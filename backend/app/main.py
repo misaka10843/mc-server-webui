@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from .db import connect, initialize, passwords
 from .plug import CloudPlug, Plug, wait_for_scan
 from .ssh_host import SSHHost, connection_options
+from .automation import Automation, AutomationRule
 import asyncssh
 import anyio
 
@@ -139,9 +140,16 @@ async def lifespan(app: FastAPI):
         ssh_host = SSHHost(json.loads(ssh_row[0]), state, set_state, ssh_log, current_policy())
         await ssh_host.start()
     state.update({"ssh_configured": bool(ssh_row), "plug_configured": plug is not None})
+    automation_task = asyncio.create_task(automation.schedule())
     try:
         yield
     finally:
+        automation_task.cancel()
+        tasks = [automation_task]
+        if automation.worker and not automation.worker.done():
+            automation.worker.cancel()
+            tasks.append(automation.worker)
+        await asyncio.gather(*tasks, return_exceptions=True)
         if ssh_host:
             await ssh_host.close()
             ssh_host = None
@@ -391,7 +399,7 @@ async def save_ssh_config(data: SSHConfig, request: Request, current=Depends(adm
     global ssh_host
     check_csrf(request, current)
     async with operation_lock:
-        if current_operation or (ssh_host and ssh_host.shutdown_lock.locked()):
+        if current_operation or automation.running or (ssh_host and ssh_host.shutdown_lock.locked()):
             raise HTTPException(409, "服务器电源操作进行中，请稍后修改 SSH")
         if agent is not None:
             raise HTTPException(409, "请先停止旧版笔记本代理，再启用 SSH")
@@ -411,6 +419,63 @@ async def save_ssh_config(data: SSHConfig, request: Request, current=Depends(adm
 def current_policy():
     with connect() as db:
         return dict(db.execute("SELECT revision, enabled, day_minutes, night_minutes, night_start, day_start FROM server_policy WHERE id=1").fetchone())
+
+
+def load_automation():
+    with connect() as db:
+        row = db.execute("SELECT rule FROM automation_rule WHERE id=1").fetchone()
+    return AutomationRule.model_validate_json(row[0]) if row else AutomationRule()
+
+
+def claim_automation(day):
+    with connect() as db:
+        return db.execute("UPDATE automation_rule SET last_day=? WHERE id=1 AND last_day IS NOT ?", (day, day)).rowcount == 1
+
+
+async def wake_automation(host):
+    if host.connection:
+        return
+    async with plug_lock:
+        if plug is None:
+            raise RuntimeError("请先配置插座")
+        if not await asyncio.to_thread(plug.status):
+            await asyncio.to_thread(plug.on)
+        set_state({"plug": "on", "shutdown": "none"})
+
+
+automation = Automation(load_automation, claim_automation, lambda: ssh_host, wake_automation, set_state, lambda: current_operation is not None or operation_lock.locked())
+
+
+@app.get("/api/v1/admin/automation")
+def get_automation(current=Depends(admin)):
+    return load_automation()
+
+
+@app.get("/api/v1/admin/automation/log")
+async def get_automation_log(current=Depends(admin)):
+    if ssh_host is None or ssh_host.connection is None:
+        raise HTTPException(503, "笔记本 SSH 未连接")
+    try:
+        output = await ssh_host.execute("sh", "-c", 'test ! -f "$HOME/.mcweb-maa.log" || tail -c 32768 "$HOME/.mcweb-maa.log"', timeout=10)
+    except (OSError, RuntimeError, asyncssh.Error) as exc:
+        raise HTTPException(502, "无法读取 MAA 日志") from exc
+    return {"output": output}
+
+
+@app.put("/api/v1/admin/automation")
+async def save_automation(data: AutomationRule, request: Request, current=Depends(admin)):
+    check_csrf(request, current)
+    with connect() as db:
+        db.execute("INSERT INTO automation_rule (id,rule) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET rule=excluded.rule", (data.model_dump_json(),))
+    return data
+
+
+@app.post("/api/v1/admin/automation/run")
+async def run_automation(request: Request, current=Depends(admin)):
+    check_csrf(request, current)
+    if not automation.start(load_automation()):
+        raise HTTPException(409, "请先配置 SSH，或等待当前任务及电源操作结束")
+    return {"ok": True}
 
 
 @app.get("/api/v1/admin/plug")
@@ -696,6 +761,8 @@ async def stop_server(request: Request, current=Depends(admin)):
     global current_operation
     check_csrf(request, current)
     async with operation_lock:
+        if automation.running:
+            raise HTTPException(409, "MAA 正在运行，暂不能关机")
         if current_operation:
             raise HTTPException(409, "Another lifecycle operation is in progress")
         if state.get("host") != "online" or state.get("minecraft") != "ready" or plug is None:
@@ -715,6 +782,8 @@ async def start_server(request: Request, current=Depends(user)):
     global current_operation
     check_csrf(request, current)
     async with operation_lock:
+        if automation.running and state.get("host") != "online":
+            raise HTTPException(409, "MAA 正在唤醒笔记本，请等 SSH 上线后再开服")
         if state.get("shutdown") in ("preparing", "poweroff_requested"):
             raise HTTPException(409, "Server is shutting down; wait for the plug to turn off")
         if current_operation:
@@ -1034,7 +1103,7 @@ async def agent_socket(ws: WebSocket):
         for future in tuple(pending.values()):
             if not future.done():
                 future.set_result({"error": "Agent disconnected; command outcome may be unknown"})
-        set_state({"host": "unknown", "host_boot_id": None, "container": "unknown", "container_exit_code": None, "container_started_at": None, "minecraft": "unknown", "minecraft_version": None, "neoforge_version": None, "mod_version": None, "online": None, "max_players": None, "players": [], "uptime_seconds": None, "mspt": None, "tps": None, "memory_used": None, "memory_max": None, "host_cpu": None, "host_memory_used": None, "host_memory_max": None, "boot_id": None, "activity_version": None, "idle_since": None, "policy_revision": None, "policy_enabled": False})
+        set_state({"host": "unknown", "host_boot_id": None, "container": "unknown", "container_exit_code": None, "container_started_at": None, "minecraft": "unknown", "minecraft_version": None, "forge_version": None, "neoforge_version": None, "mod_version": None, "online": None, "max_players": None, "players": [], "uptime_seconds": None, "mspt": None, "tps": None, "memory_used": None, "memory_max": None, "host_cpu": None, "host_memory_used": None, "host_memory_max": None, "boot_id": None, "activity_version": None, "idle_since": None, "policy_revision": None, "policy_enabled": False})
 
 
 static_dir = os.environ.get("MCWEB_STATIC_DIR")

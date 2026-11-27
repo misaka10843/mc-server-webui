@@ -1,4 +1,5 @@
 .git
+mod/
 .venv
 **/__pycache__
 **/*.pyc

@@ -1,4 +1,5 @@
 FROM node:24-alpine AS frontend
+ARG NPM_CONFIG_REGISTRY=https://registry.npmjs.org
 RUN npm install -g pnpm@12.14.0
 WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -22,5 +23,6 @@ COPY --chmod=755 backend/app /app/app
 COPY --chmod=755 agent/mc_agent/idle.py /app/mc_agent/idle.py
 COPY --chmod=755 --from=frontend /src/frontend/dist /app/static
 ENV PYTHONPATH=/app PYTHONUNBUFFERED=1 MCWEB_DB=/data/mcweb.sqlite3 MCWEB_STATIC_DIR=/app/static
+RUN groupadd --gid 1000 mcweb && useradd --uid 1000 --gid mcweb --no-create-home mcweb
 USER 1000:1000
 CMD ["python", "-m", "app.server"]

@@ -57,7 +57,8 @@ sudo usermod -aG docker "$USER"
 
 将 `command-api` JAR 放入现有服务端的 `mods/` 目录。客户端无需安装。
 
-当前 mod 对应 **Minecraft 1.21.1 / NeoForge 21.1.265 或更新的 21.1 版本 / Java 21**。先核对整合包版本并备份世界，再修改服务端。源码构建方法见 command-api 仓库 README，构建产物在 `build/libs/`。
+- **Minecraft 1.20.1 / Forge 47.4.10 / Java 17**：使用 [本仓库的 Forge 构建](../mod/forge-1.20.1/README.md)，安装带 `-all.jar` 后缀的产物。
+- **Minecraft 1.21.1 / NeoForge 21.1.265 或更新的 21.1 版本 / Java 21**：使用原来的 NeoForge 版。
 
 在笔记本的现有 Minecraft Compose 中合并下列内容。保留原来的世界目录、内存、整合包及游戏端口配置：
 

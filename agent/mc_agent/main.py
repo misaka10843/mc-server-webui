@@ -197,7 +197,7 @@ async def mod_connection():
                 async for payload in ws:
                     message = json.loads(payload)
                     if message.get("type") == "status":
-                        fields = ("minecraft", "minecraft_version", "neoforge_version", "mod_version", "online", "max_players", "players", "boot_id", "activity_version", "uptime_seconds", "mspt", "tps", "memory_used", "memory_max")
+                        fields = ("minecraft", "minecraft_version", "forge_version", "neoforge_version", "mod_version", "online", "max_players", "players", "boot_id", "activity_version", "uptime_seconds", "mspt", "tps", "memory_used", "memory_max")
                         set_state({key: message.get(key) for key in fields})
                     elif message.get("type") == "response":
                         future = mod_pending.get(message.get("id"))
@@ -213,7 +213,7 @@ async def mod_connection():
             for future in tuple(mod_pending.values()):
                 if not future.done():
                     future.set_exception(ConnectionError("Minecraft connection lost"))
-        set_state({"minecraft": "unknown", "minecraft_version": None, "neoforge_version": None, "mod_version": None, "online": None, "max_players": None, "players": [], "boot_id": None, "activity_version": None, "uptime_seconds": None, "mspt": None, "tps": None, "memory_used": None, "memory_max": None})
+        set_state({"minecraft": "unknown", "minecraft_version": None, "forge_version": None, "neoforge_version": None, "mod_version": None, "online": None, "max_players": None, "players": [], "boot_id": None, "activity_version": None, "uptime_seconds": None, "mspt": None, "tps": None, "memory_used": None, "memory_max": None})
         await asyncio.sleep(delay)
         delay = min(delay * 2, 30)
 

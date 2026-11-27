@@ -1,0 +1,23 @@
+modLoader = "javafml"
+loaderVersion = "[47,48)"
+license = "All Rights Reserved"
+
+[[mods]]
+modId = "command_api"
+version = "${file.jarVersion}"
+displayName = "Command API"
+displayTest = "IGNORE_SERVER_VERSION"
+
+[[dependencies.command_api]]
+modId = "forge"
+mandatory = true
+versionRange = "[47.4.10,48)"
+ordering = "NONE"
+side = "SERVER"
+
+[[dependencies.command_api]]
+modId = "minecraft"
+mandatory = true
+versionRange = "[1.20.1,1.20.2)"
+ordering = "NONE"
+side = "SERVER"

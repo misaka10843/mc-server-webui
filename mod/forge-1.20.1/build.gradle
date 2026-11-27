@@ -1,0 +1,55 @@
+plugins {
+    id 'java'
+    id 'net.minecraftforge.gradle' version '6.0.54'
+}
+
+version = '0.1.0'
+group = 'dev.mcserver'
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+jarJar.enable()
+
+minecraft {
+    mappings channel: 'official', version: '1.20.1'
+    runs {
+        server {
+            workingDirectory project.file('run')
+            args '--nogui'
+            mods {
+                command_api { source sourceSets.main }
+            }
+        }
+    }
+}
+
+repositories {
+    maven {
+        url = 'https://maven.aliyun.com/repository/central'
+        content {
+            excludeGroupByRegex 'net\\.minecraftforge(\\..*)?'
+            excludeGroupByRegex 'com\\.mojang(\\..*)?'
+            excludeGroup 'net.minecraft'
+            excludeGroup 'de.oceanlabs.mcp'
+        }
+    }
+}
+
+dependencies {
+    minecraft 'net.minecraftforge:forge:1.20.1-47.4.10'
+    minecraftLibrary 'io.netty:netty-codec-http:4.1.82.Final'
+    jarJar('io.netty:netty-codec-http:[4.1.82.Final,4.2)') {
+        transitive = false
+        jarJar.pin(it, '4.1.82.Final')
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+tasks.named('jar') {
+    manifest.attributes('Implementation-Version': project.version)
+    finalizedBy 'reobfJar'
+}
+tasks.named('jarJar') {
+    manifest.attributes('Implementation-Version': project.version)
+    finalizedBy 'reobfJarJar'
+}

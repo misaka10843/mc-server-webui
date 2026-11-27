@@ -1,0 +1,15 @@
+services:
+  android:
+    image: redroid/redroid:14.0.0-latest
+    restart: unless-stopped
+    privileged: true
+    devices:
+      - /dev/dri:/dev/dri
+    ports:
+      - "127.0.0.1:5555:5555"
+    volumes:
+      - ./android-data:/data
+    command:
+      - androidboot.use_memfd=1
+      - androidboot.redroid_gpu_mode=host
+      - androidboot.redroid_gpu_node=${ANDROID_GPU_NODE:-/dev/dri/renderD128}

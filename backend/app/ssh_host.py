@@ -42,6 +42,7 @@ class SSHHost:
         self.shutdown_lock = asyncio.Lock()
         self.changed = asyncio.Event()
         self.seen_boot = None
+        self.automation_active = False
         self.apply_policy(policy)
 
     def publish(self, values):
@@ -99,7 +100,7 @@ class SSHHost:
                     data = await self.refresh_container()
                     if boot != self.seen_boot:
                         self.seen_boot = boot
-                        if data["State"]["Status"] in ("exited", "created") and self.state.get("shutdown") not in ("preparing", "poweroff_requested"):
+                        if not self.automation_active and data["State"]["Status"] in ("exited", "created") and self.state.get("shutdown") not in ("preparing", "poweroff_requested"):
                             await self.execute("docker", "start", self.config["container"])
                             await self.refresh_container()
                     delay = 1
@@ -161,7 +162,7 @@ class SSHHost:
                     async for raw in ws:
                         message = json.loads(raw)
                         if message.get("type") == "status":
-                            fields = ("minecraft", "minecraft_version", "neoforge_version", "mod_version", "online", "max_players", "players", "boot_id", "activity_version", "uptime_seconds", "mspt", "tps", "memory_used", "memory_max")
+                            fields = ("minecraft", "minecraft_version", "forge_version", "neoforge_version", "mod_version", "online", "max_players", "players", "boot_id", "activity_version", "uptime_seconds", "mspt", "tps", "memory_used", "memory_max")
                             self.publish({**{key: message.get(key) for key in fields}, "mod_error": None})
                         elif message.get("type") == "response":
                             future = self.pending.get(message.get("id"))
@@ -248,8 +249,18 @@ class SSHHost:
             if process:
                 process.close()
 
+    async def poweroff(self):
+        args = ["systemctl", "poweroff"] if self.config["username"] == "root" else ["sudo", "-n", "systemctl", "poweroff"]
+        try:
+            command = shlex.join(args)
+            await self.execute("sh", "-lc", 'exec flock -n "$HOME/.mcweb-maa.lock" ' + command, timeout=15)
+        except asyncssh.ConnectionLost:
+            logger.info("SSH disconnected after poweroff request")
+
     async def shutdown(self, automatic=None):
         async with self.shutdown_lock:
+            if self.automation_active:
+                return
             try:
                 before = await self.inspect()
                 if before["State"]["Status"] != "running" or before["HostConfig"]["RestartPolicy"]["Name"] not in ("no", ""):
@@ -264,11 +275,7 @@ class SSHHost:
                 if code != "0" or after["State"]["Status"] != "exited" or after["State"]["ExitCode"] != 0 or after["State"]["StartedAt"] != before["State"]["StartedAt"] or after["RestartCount"] != before["RestartCount"] or after["HostConfig"]["RestartPolicy"]["Name"] not in ("no", ""):
                     raise RuntimeError("Minecraft 未正常退出或容器状态改变，已取消系统关机")
                 self.publish({"shutdown": "poweroff_requested"})
-                args = ["systemctl", "poweroff"] if self.config["username"] == "root" else ["sudo", "-n", "systemctl", "poweroff"]
-                try:
-                    await self.execute(*args, timeout=15)
-                except asyncssh.ConnectionLost:
-                    logger.info("SSH disconnected after poweroff request")
+                await self.poweroff()
             except Exception as exc:
                 logger.warning("SSH shutdown stopped: %s", type(exc).__name__)
                 if automatic and str(exc) in ("Shutdown request expired", "Shutdown conditions changed"):
@@ -292,6 +299,9 @@ class SSHHost:
             self.update({"idle_since": None if elapsed is None else time.time() - elapsed})
             now = datetime.now(ZoneInfo("Asia/Hong_Kong"))
             idle_policy = IdlePolicy(day_timeout=timedelta(minutes=policy["day_minutes"]), night_timeout=timedelta(minutes=policy["night_minutes"]), night_start=clock_time.fromisoformat(policy["night_start"]), day_start=clock_time.fromisoformat(policy["day_start"]))
+            if self.automation_active and elapsed is not None and idle_policy.is_due(now, elapsed):
+                await self.changed.wait()
+                continue
             if elapsed is not None and idle_policy.is_due(now, elapsed):
                 boundaries = [datetime.combine(now.date() + timedelta(days=day), boundary, tzinfo=now.tzinfo) for day in (0, 1) for boundary in (idle_policy.day_start, idle_policy.night_start)]
                 expiry = min(int(now.timestamp() * 1000) + 10000, int(min(point for point in boundaries if point > now).timestamp() * 1000))
