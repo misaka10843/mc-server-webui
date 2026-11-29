@@ -21,12 +21,15 @@ class SSHHostTests(unittest.IsolatedAsyncioTestCase):
         async def mod(ws):
             self.assertEqual(ws.request.path, "/ws")
             self.assertEqual(ws.request.headers["Authorization"], "Bearer mod-secret")
-            await ws.send(json.dumps({"type": "status", "minecraft": "ready", "online": 0, "boot_id": "boot", "activity_version": 1}))
+            await ws.send(json.dumps({"type": "status", "minecraft": "ready", "minecraft_version": "1.20.1",
+                                      "forge_version": "47.4.2", "mod_version": "0.1.0", "online": 0,
+                                      "boot_id": "boot", "activity_version": 1}))
             async for raw in ws:
                 request = json.loads(raw)
                 if request["type"] in ("shutdown", "shutdown_manual"):
                     self.exited = True
-                await ws.send(json.dumps({"type": "response", "id": request["id"], "output": ["ok"]}))
+                result = {"suggestions": [{"text": "list", "start": 0, "end": 2}]} if request["type"] == "completion" else {"output": ["ok"]}
+                await ws.send(json.dumps({"type": "response", "id": request["id"], **result}))
 
         self.mod_server = await serve(mod, "127.0.0.1", 0)
         mod_port = self.mod_server.sockets[0].getsockname()[1]
@@ -82,12 +85,26 @@ class SSHHostTests(unittest.IsolatedAsyncioTestCase):
         await self.host.start()
         await asyncio.wait_for(self.ready.wait(), 5)
         self.assertEqual(self.state["host"], "online")
+        self.assertEqual(self.state["forge_version"], "47.4.2")
         response = await self.host.request("command", {"input": "list"}, 5)
         self.assertEqual(response["output"], ["ok"])
+        completion = await self.host.request("completion", {"input": "li", "cursor": 2}, 5)
+        self.assertEqual(completion["suggestions"], [{"text": "list", "start": 0, "end": 2}])
         await self.host.shutdown()
         self.assertTrue(self.poweroff)
         self.assertEqual(self.state["shutdown"], "poweroff_requested")
         self.assertTrue(any(command.startswith("docker wait") for command in self.commands))
+
+    async def test_websocket_disconnect_clears_forge_version(self):
+        await self.host.start()
+        await asyncio.wait_for(self.ready.wait(), 5)
+        await self.host.mod.close()
+        async with asyncio.timeout(5):
+            while self.state.get("minecraft") == "ready":
+                self.host.changed.clear()
+                await self.host.changed.wait()
+        self.assertIsNone(self.state["forge_version"])
+        self.assertIsNone(self.state["mod_version"])
 
     async def test_nonzero_minecraft_exit_never_powers_off(self):
         await self.host.start()

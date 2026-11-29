@@ -1,6 +1,6 @@
 # Command API · Forge 1.20.1
 
-服务端模组，目标版本为 Minecraft 1.20.1、Forge 47.4.10 和 Java 17。玩家客户端无需安装。
+服务端模组，默认针对 Minecraft 1.20.1、Forge 47.4.2 和 Java 17 构建。玩家客户端无需安装。需要更换 Forge 构建版本时，只需修改 `gradle.properties` 中的 `forge_version`。
 
 ```powershell
 $env:JAVA_HOME = 'D:\PL\java\17'

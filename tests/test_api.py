@@ -185,6 +185,28 @@ class ApiTests(unittest.TestCase):
                 row = conn.execute("SELECT did, region, siid, piid, user_id, security, service_token FROM cloud_plug").fetchone()
             self.assertTrue(main.CloudPlug(**dict(row)).status())
 
+    def test_cloud_meter_updates_status_and_records_only_valid_power(self):
+        path = "/api/v1/server/plug/power"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.login("user")
+        plug = main.CloudPlug("plug", "cn", 2, 1, "123", "secret", "session", model="cuco.plug.v3")
+        switch = {"siid": 2, "piid": 1, "code": 0, "value": True}
+        watts = {"siid": 11, "piid": 2, "code": 0, "value": 37.5}
+        with patch.object(main, "plug", plug), patch("app.plug.api") as cloud:
+            main.state["plug_meter"] = plug.meter_key
+            cloud.return_value = {"code": 0, "result": [watts, switch]}
+            self.client.portal.call(main.sample_plug)
+            self.assertEqual(main.state["plug"], "on")
+            self.assertEqual(main.state["plug_power"][1], 37.5)
+            self.assertEqual(self.client.get(path).json()["samples"], [main.state["plug_power"]])
+            self.assertEqual(len(cloud.call_args.args[3]["params"]), 2)
+            watts["code"] = -4001
+            switch["value"] = False
+            self.client.portal.call(main.sample_plug)
+            self.assertEqual(main.state["plug"], "off")
+            self.assertIsNone(main.state["plug_power"])
+            self.assertEqual(len(self.client.get(path).json()["samples"]), 1)
+
     def test_multiple_same_origin_addresses_and_cross_origin_rejection(self):
         credentials = {"username": "user", "password": "long-enough-password"}
         for address in ("http://192.168.101.2:8080", "http://203.0.113.10:19080"):

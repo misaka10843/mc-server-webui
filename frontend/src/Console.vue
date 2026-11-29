@@ -33,7 +33,10 @@ function completeLater() {
     try {
       const cursor = inputElement()?.selectionStart ?? input.value.length
       const result = await request("completions", { input: input.value, cursor })
-      if (seq === requestNumber) { entries.value = result.suggestions; active.value = 0 }
+      if (seq === requestNumber) {
+        entries.value = result.suggestions.filter((item: Suggestion) => input.value.slice(item.start, item.end) !== item.text)
+        active.value = 0
+      }
     } catch { if (seq === requestNumber) entries.value = [] }
   }, 150)
 }

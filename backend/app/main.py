@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .db import connect, initialize, passwords
-from .plug import CloudPlug, Plug, wait_for_scan
+from .plug import CloudPlug, Plug, meter_key, wait_for_scan
 from .ssh_host import SSHHost, connection_options
 from .automation import Automation, AutomationRule
 import asyncssh
@@ -64,29 +64,51 @@ async def read_plug():
         return await asyncio.to_thread(plug.status)
 
 
+def update_plug_status(on, **telemetry):
+    if on and state.get("shutdown") == "off":
+        telemetry["shutdown"] = "none"
+    if not on and agent is None and state.get("shutdown") in ("preparing", "poweroff_requested"):
+        telemetry["shutdown"] = "off"
+        audit(None, "plug_off", "Smart plug reports off after shutdown")
+    set_state({"plug": "on" if on else "off", **telemetry})
+
+
+def record_power(key, sample):
+    with connect() as db:
+        db.execute("INSERT INTO plug_power VALUES (?,?,?) ON CONFLICT DO NOTHING", (key, *sample))
+
+
+async def sample_plug():
+    async with plug_lock:
+        if plug is None:
+            return
+        try:
+            on, watts = await asyncio.to_thread(plug.sample)
+        except Exception as exc:
+            if state.get("plug") != "unknown":
+                logger.warning("Smart plug status failed: %s", type(exc).__name__)
+            set_state({"plug": "unknown", "plug_power": None})
+            return
+        sample = [time.time(), watts] if watts is not None else None
+        if sample is not None:
+            try:
+                await asyncio.to_thread(record_power, plug.meter_key, sample)
+            except sqlite3.Error:
+                logger.exception("Could not record smart plug power")
+        update_plug_status(on, plug_power=sample)
+
+
 async def monitor_plug():
     while True:
-        if plug is None or isinstance(plug, CloudPlug):
-            await asyncio.sleep(30)
-            continue
-        try:
-            value = await read_plug()
-            set_state({"plug": "on" if value else "off"})
-            if value and state.get("shutdown") == "off":
-                set_state({"shutdown": "none"})
-            if not value and agent is None and state.get("shutdown") in ("preparing", "poweroff_requested"):
-                set_state({"shutdown": "off"})
-                audit(None, "plug_off", "Smart plug reports off after shutdown")
-        except Exception:
-            logger.exception("Smart plug status failed")
-            set_state({"plug": "unknown"})
-        await asyncio.sleep(30)
+        await sample_plug()
+        await asyncio.sleep(60)
 
 
 def cleanup_expired():
     with connect() as db:
         db.execute("DELETE FROM sessions WHERE expires_at < ?", (time.time(),))
         db.execute("DELETE FROM audit_events WHERE created_at < ?", (time.time() - 90 * 86400,))
+        db.execute("DELETE FROM plug_power WHERE sampled_at < ?", (time.time() - 2 * 86400,))
 
 
 async def maintenance():
@@ -126,20 +148,21 @@ async def lifespan(app: FastAPI):
     state["operation"] = dict(previous) if previous else None
     keys = ("MCWEB_PLUG_IP", "MCWEB_PLUG_TOKEN", "MCWEB_PLUG_MODEL", "MCWEB_PLUG_SWITCH_SIID", "MCWEB_PLUG_SWITCH_PIID")
     with connect() as db:
-        cloud_row = db.execute("SELECT did, region, siid, piid, user_id, security, service_token FROM cloud_plug WHERE id=1").fetchone()
+        cloud_row = db.execute("SELECT did, region, siid, piid, user_id, security, service_token, model FROM cloud_plug WHERE id=1").fetchone()
         row = db.execute("SELECT ip, token, model, siid, piid FROM plug_config WHERE id=1").fetchone()
         if row is None and all(os.environ.get(key) and not os.environ[key].startswith("REPLACE_WITH_") for key in keys):
             db.execute("INSERT INTO plug_config VALUES (1,?,?,?,?,?)", tuple(os.environ[key] for key in keys))
             row = db.execute("SELECT ip, token, model, siid, piid FROM plug_config WHERE id=1").fetchone()
     plug = CloudPlug(**dict(cloud_row)) if cloud_row else Plug(**dict(row)) if row else None
-    monitor = asyncio.create_task(monitor_plug())
     maintenance_task = asyncio.create_task(maintenance())
     with connect() as db:
         ssh_row = db.execute("SELECT config FROM ssh_host WHERE id=1").fetchone()
     if ssh_row:
         ssh_host = SSHHost(json.loads(ssh_row[0]), state, set_state, ssh_log, current_policy())
         await ssh_host.start()
-    state.update({"ssh_configured": bool(ssh_row), "plug_configured": plug is not None})
+    state.update({"ssh_configured": bool(ssh_row), "plug_configured": plug is not None,
+                  "plug": "unknown", "plug_meter": plug.meter_key if plug else None, "plug_power": None})
+    monitor = asyncio.create_task(monitor_plug())
     automation_task = asyncio.create_task(automation.schedule())
     try:
         yield
@@ -494,15 +517,23 @@ async def refresh_plug(request: Request, current=Depends(user)):
     try:
         value = await read_plug()
     except Exception as exc:
-        set_state({"plug": "unknown"})
+        set_state({"plug": "unknown", "plug_power": None})
         raise HTTPException(502, "无法读取插座，请检查设备在线状态；米家云模式下可能需要管理员重新扫码") from exc
-    set_state({"plug": "on" if value else "off"})
-    if value and state.get("shutdown") == "off":
-        set_state({"shutdown": "none"})
-    if not value and agent is None and state.get("shutdown") in ("preparing", "poweroff_requested"):
-        set_state({"shutdown": "off"})
-        audit(None, "plug_off", "Smart plug reports off after shutdown")
+    update_plug_status(value)
     return {"plug": "on" if value else "off"}
+
+
+@app.get("/api/v1/server/plug/power")
+def plug_power_history(current=Depends(user)):
+    key = state.get("plug_meter")
+    if not key:
+        return {"samples": []}
+    with connect() as db:
+        rows = db.execute(
+            "SELECT sampled_at, watts FROM plug_power WHERE meter = ? AND sampled_at >= ? ORDER BY sampled_at",
+            (key, time.time() - 86400 - 120),
+        ).fetchall()
+    return {"samples": [tuple(row) for row in rows]}
 
 
 @app.put("/api/v1/admin/plug")
@@ -528,7 +559,7 @@ async def save_plug_config(data: PlugConfig, request: Request, current=Depends(a
                 db.execute("INSERT INTO plug_config VALUES (1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET ip=excluded.ip, token=excluded.token, model=excluded.model, siid=excluded.siid, piid=excluded.piid", (data.ip, token, data.model, data.siid, data.piid))
                 db.execute("DELETE FROM cloud_plug")
             plug = candidate
-            set_state({"plug": "on" if value else "off", "plug_configured": True})
+            update_plug_status(value, plug_configured=True, plug_meter=meter_key(data.model, "local", data.ip, token), plug_power=None)
     audit(current["id"], "update_plug", data.model)
     return {"ok": True}
 
@@ -543,7 +574,7 @@ async def save_cloud_plug(data: CloudPlugSelection, request: Request, current=De
     device = discovery["devices"].get(data.did)
     if device is None:
         raise HTTPException(400, "请从扫码结果中选择插座")
-    candidate = CloudPlug(data.did, discovery["region"], data.siid, data.piid, *discovery["session"])
+    candidate = CloudPlug(data.did, discovery["region"], data.siid, data.piid, *discovery["session"], model=device["model"])
     async with operation_lock:
         if current_operation is not None:
             raise HTTPException(409, "服务器电源操作进行中，请稍后修改插座")
@@ -556,7 +587,7 @@ async def save_cloud_plug(data: CloudPlugSelection, request: Request, current=De
             with connect() as db:
                 db.execute("INSERT INTO cloud_plug VALUES (1,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET did=excluded.did, region=excluded.region, model=excluded.model, siid=excluded.siid, piid=excluded.piid, user_id=excluded.user_id, security=excluded.security, service_token=excluded.service_token", (data.did, discovery["region"], device["model"], data.siid, data.piid, *discovery["session"]))
             plug = candidate
-            set_state({"plug": "on" if value else "off", "plug_configured": True})
+            update_plug_status(value, plug_configured=True, plug_meter=candidate.meter_key, plug_power=None)
     cloud_discoveries.pop(data.discovery, None)
     audit(current["id"], "update_plug_cloud", device["model"])
     return {"ok": True}

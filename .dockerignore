@@ -8,3 +8,10 @@ frontend/dist
 .env
 data
 *.sqlite3*
+docs/
+tests/
+deploy/maa/
+deploy/agent/
+.github/
+.pytest_cache/
+.history/

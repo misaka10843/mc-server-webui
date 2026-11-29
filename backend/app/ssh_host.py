@@ -9,11 +9,15 @@ from zoneinfo import ZoneInfo
 
 import asyncssh
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed, InvalidHandshake
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
 from mc_agent.idle import IdlePolicy, IdleTracker
 
 logger = logging.getLogger(__name__)
+MOD_FIELDS = ("minecraft", "minecraft_version", "forge_version", "neoforge_version", "mod_version",
+              "online", "max_players", "players", "boot_id", "activity_version", "uptime_seconds",
+              "mspt", "tps", "memory_used", "memory_max")
+DISCONNECTED_MOD = {**dict.fromkeys(MOD_FIELDS), "minecraft": "unknown", "players": []}
 
 
 def connection_options(config):
@@ -121,7 +125,7 @@ class SSHHost:
             finally:
                 self.connection = None
                 self.mod = None
-                self.publish({"host": "unknown", "minecraft": "unknown", "container": "unknown", "online": None, "players": [], "boot_id": None, "activity_version": None, "idle_since": None})
+                self.publish({**DISCONNECTED_MOD, "host": "unknown", "container": "unknown", "idle_since": None})
                 if self.log_task:
                     self.log_task.cancel()
                     await asyncio.gather(self.log_task, return_exceptions=True)
@@ -162,21 +166,21 @@ class SSHHost:
                     async for raw in ws:
                         message = json.loads(raw)
                         if message.get("type") == "status":
-                            fields = ("minecraft", "minecraft_version", "forge_version", "neoforge_version", "mod_version", "online", "max_players", "players", "boot_id", "activity_version", "uptime_seconds", "mspt", "tps", "memory_used", "memory_max")
-                            self.publish({**{key: message.get(key) for key in fields}, "mod_error": None})
+                            self.publish({**{key: message.get(key) for key in MOD_FIELDS}, "mod_error": None})
                         elif message.get("type") == "response":
                             future = self.pending.get(message.get("id"))
                             if future and not future.done():
                                 future.set_result(message)
-            except (OSError, ConnectionClosed, InvalidHandshake, TimeoutError):
+            except (OSError, ConnectionClosed, InvalidHandshake, TimeoutError) as exc:
                 logger.info("Minecraft mod connection unavailable over SSH")
-                self.publish({"mod_error": "无法连接 command-api，请检查 mod 是否启动、端口和密钥"})
+                denied = isinstance(exc, InvalidStatus) and exc.response.status_code == 401
+                self.publish({"mod_error": "command-api 密钥不匹配，请核对 COMMAND_API_TOKEN" if denied else "无法连接 command-api，请检查 mod 是否启动及 SSH 隧道目标端口"})
             finally:
                 self.mod = None
                 for future in tuple(self.pending.values()):
                     if not future.done():
                         future.set_exception(ConnectionError("Minecraft 连接中断，命令结果未知"))
-                self.publish({"minecraft": "unknown", "online": None, "players": [], "boot_id": None, "activity_version": None})
+                self.publish(DISCONNECTED_MOD)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
 

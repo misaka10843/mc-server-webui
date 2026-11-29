@@ -57,7 +57,7 @@ sudo usermod -aG docker "$USER"
 
 将 `command-api` JAR 放入现有服务端的 `mods/` 目录。客户端无需安装。
 
-- **Minecraft 1.20.1 / Forge 47.4.10 / Java 17**：使用 [本仓库的 Forge 构建](../mod/forge-1.20.1/README.md)，安装带 `-all.jar` 后缀的产物。
+- **Minecraft 1.20.1 / Forge 47.4.2 / Java 17**：使用 [本仓库的 Forge 构建](../mod/forge-1.20.1/README.md)，安装带 `-all.jar` 后缀的产物。
 - **Minecraft 1.21.1 / NeoForge 21.1.265 或更新的 21.1 版本 / Java 21**：使用原来的 NeoForge 版。
 
 在笔记本的现有 Minecraft Compose 中合并下列内容。保留原来的世界目录、内存、整合包及游戏端口配置：
@@ -132,9 +132,6 @@ cd /volume1/docker/mc-server-webui
 ```bash
 cp deploy/backend.env.example .env
 chmod 600 .env
-mkdir -p data
-sudo chown 1000:1000 data
-sudo chmod 700 data
 ```
 
 `.env` 只需要几项基础配置：
@@ -210,7 +207,9 @@ sudo docker compose up -d --no-build
 
 米家云模式不需要插座 IP 或设备 token，也不要求 NAS 能直连插座。保存前通过云端验证读取，成功后立即生效；云会话保存在 NAS 数据库，过期时重新扫码即可。
 
-只有确认 NAS 可以局域网直连插座时，才使用“局域网直连”页。云端状态按需读取，可在概览里点击“刷新插座状态”；不会持续轮询米家云。
+只有确认 NAS 可以局域网直连插座时，才使用“局域网直连”页。NAS 约每分钟读取一次已配置的插座，再通过 SSE 推送状态，打开多个网页也共用这份采样。
+
+米家智能插座 3（`cuco.plug.v3`）的“插座用电”卡片会显示当前功率和最近 24 小时的功率图。填写当地电价（元/kWh）后，会按已采样时段估算电费。电价保存在当前浏览器，历史从新版启动后开始积累，断线时段留空。
 
 ## 4. 验证开服与关机
 
@@ -224,7 +223,7 @@ sudo docker compose up -d --no-build
 
 1. 保留世界备份，先确认网页显示游戏在线及正确的玩家数量。
 2. 管理员点击“正常关机”。有玩家时会先广播 60 秒；mod 保存世界并停服，NAS 复核容器正常退出后再请求系统关机。
-3. 确认笔记本关闭、插座随后按低功率规则断电。点击“刷新插座状态”确认。
+3. 确认笔记本关闭、插座随后按低功率规则断电。等待概览里的插座状态自动更新。
 4. 点击“启动服务器”。进度应依次经过插座供电、笔记本上线、启动容器、加载世界、可以加入。
 5. 手动流程正常后，再进入“自动关机”启用计划。
 
@@ -289,14 +288,14 @@ sudo docker compose up -d --force-recreate
 
 ### 提示 SQLite 或 `/data` 无写入权限
 
-在 NAS 项目目录修正数据库目录的所属用户：
+新版镜像启动时会将 `/data` 和已有的 SQLite 数据文件交给 UID 1000，WebUI 也以该用户运行。使用源码部署时，在 NAS 的项目目录更新源码后重建：
 
 ```bash
-sudo chown -R 1000:1000 ./data
-sudo chmod 700 ./data
-sudo chmod 600 .env
-sudo docker compose up -d
+sudo docker compose up -d --build
+sudo docker compose logs --tail=50 webui
 ```
+
+如果容器仍报权限错误，检查 `./data` 是否为可写挂载，以及群晖共享文件夹的 ACL 是否允许该目录写入。自行指定 Compose 的 `user:` 时，需要让该用户拥有数据库目录的写入权限。
 
 ### SSH 已连接，Minecraft 仍在加载
 

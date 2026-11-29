@@ -20,6 +20,7 @@ import { apiFetch, apiRequest } from "./api"
 const Console = defineAsyncComponent(() => import("./Console.vue"))
 const LogViewer = defineAsyncComponent(() => import("./LogViewer.vue"))
 const PlugSettings = defineAsyncComponent(() => import("./PlugSettings.vue"))
+const PlugPower = defineAsyncComponent(() => import("./PlugPower.vue"))
 const AutomationRules = defineAsyncComponent(() => import("./AutomationRules.vue"))
 const Policy = defineAsyncComponent(() => import("./Policy.vue"))
 const SSHSettings = defineAsyncComponent(() => import("./SSHSettings.vue"))
@@ -29,6 +30,7 @@ type User = { username: string; role: "admin" | "user" }
 type Operation = { id: string; kind?: string; status: string; detail: string; created_at?: number }
 type Status = {
   host: string; container?: string; minecraft: string; plug: string
+  plug_meter?: string | null; plug_power?: [number, number] | null
   automation?: { status: string; detail: string }; ssh_configured?: boolean; plug_configured?: boolean; ssh_error?: string | null; mod_error?: string | null
   server_lan_address?: string; server_address?: string; operation?: Operation | null
   shutdown?: string; shutdown_error?: string | null; policy_revision?: number | null; policy_enabled?: boolean
@@ -49,7 +51,6 @@ const setupRequired = ref(false)
 const initializing = ref(true)
 const authBusy = ref(false)
 const busy = ref(false)
-const refreshing = ref(false)
 const error = ref("")
 const notice = ref("")
 const connected = ref(false)
@@ -152,12 +153,6 @@ async function lifecycle(path: string) {
   } catch (e) { error.value = e instanceof Error ? e.message : String(e) }
   finally { busy.value = false; confirmShutdown.value = false }
 }
-async function refreshPlug() {
-  refreshing.value = true; error.value = ""; notice.value = ""
-  try { await apiRequest("/api/v1/server/plug/refresh", { method: "POST" }); notice.value = "插座状态已更新" }
-  catch (e) { error.value = e instanceof Error ? e.message : String(e) }
-  finally { refreshing.value = false }
-}
 async function copyAddress(address: string) {
   try { await navigator.clipboard.writeText(address); notice.value = "游戏地址已复制" }
   catch { notice.value = `请手动复制：${address}` }
@@ -222,7 +217,8 @@ onUnmounted(() => { source?.close(); if (clockTimer) clearInterval(clockTimer) }
             <MoeAlert v-if="status.shutdown === 'failed'" title="关机已暂停" color="warning" class="page-feedback">{{ status.shutdown_error || '上一次关机未完成，请检查连接。' }}<template v-if="admin" #actions><MoeButton variant="light" size="sm" @click="page = 'automation'">查看关机设置</MoeButton></template></MoeAlert>
             <MoeAlert v-if="operation?.status === 'failed'" title="上次操作未完成" color="warning" class="page-feedback">{{ operation.detail }}</MoeAlert>
             <div class="metric-grid"><MoeCard><span class="metric-label">在线玩家</span><strong class="metric-value">{{ status.online ?? '—' }}<small> / {{ status.max_players ?? '—' }}</small></strong><span class="metric-hint">{{ ready ? status.online ? '有人正在探索世界' : '世界安静，等待下一次冒险' : '服务器就绪后显示' }}</span></MoeCard><MoeCard><span class="metric-label">服务器 TPS</span><strong class="metric-value">{{ status.tps?.toFixed(1) ?? '—' }}<small> / 20</small></strong><span class="metric-hint">{{ status.mspt == null ? '等待性能数据' : `${status.mspt.toFixed(1)} ms / tick` }}</span></MoeCard><MoeCard><span class="metric-label">游戏内存</span><strong class="metric-value">{{ memory }}</strong><MoeProgress v-if="status.memory_max" label="游戏内存使用" :value="memoryPercent" /><span v-else class="metric-hint">服务器就绪后显示</span></MoeCard><MoeCard><span class="metric-label">本次运行</span><strong class="metric-value metric-uptime">{{ uptime }}</strong><span class="metric-hint">{{ remaining ? `${remaining} 后进入关机流程` : status.policy_enabled ? '空闲时自动关机' : '自动关机未启用' }}</span></MoeCard></div>
-            <div class="overview-grid"><div class="overview-primary"><MoeCard title="在线玩家" :description="status.online ? `${status.online} 位玩家正在服务器中` : '邀请朋友，一起填满这个世界'"><div v-if="status.players?.length" class="player-list"><div v-for="player in status.players" :key="player.uuid" class="player-item"><span class="player-avatar">{{ player.name.slice(0, 1).toUpperCase() }}</span><strong>{{ player.name }}</strong><MoeBadge color="success">在线</MoeBadge></div></div><MoeEmptyState v-else :title="ready ? '现在还没有玩家' : '服务器尚未就绪'" :description="ready ? '复制右侧的连接地址，邀请朋友加入。' : '开服后会实时显示在线玩家。'" icon="user" /></MoeCard><MoeCard v-if="status.minecraft_version" class="version-card"><span>运行版本</span><div><MoeBadge>Minecraft {{ status.minecraft_version }}</MoeBadge><MoeBadge v-if="status.forge_version">Forge {{ status.forge_version }}</MoeBadge><MoeBadge v-else-if="status.neoforge_version">NeoForge {{ status.neoforge_version }}</MoeBadge><MoeBadge>Command API {{ status.mod_version }}</MoeBadge></div></MoeCard></div><div class="overview-secondary"><MoeCard title="连接地址"><div v-for="address in [{ name: '局域网', value: status.server_lan_address }, { name: '公网', value: status.server_address }].filter(item => item.value)" :key="address.name" class="address-item"><span>{{ address.name }}</span><code>{{ address.value }}</code><MoeButton icon-only variant="light" color="default" :aria-label="`复制${address.name}地址`" @click="copyAddress(address.value!)"><MoeIcon name="copy" /></MoeButton></div><p class="panel-note">{{ status.server_address ? '外网玩家使用公网地址加入。' : '外网玩家请使用管理员提供的游戏地址。' }}</p></MoeCard><MoeCard title="连接状态"><div class="connection-row"><span>笔记本 SSH</span><MoeBadge :color="status.host === 'online' ? 'success' : 'default'">{{ label(status.host) }}</MoeBadge></div><div class="connection-row"><span>Minecraft 容器</span><MoeBadge :color="status.container === 'running' ? 'success' : 'default'">{{ label(status.container) }}</MoeBadge></div><div class="connection-row"><span>智能插座</span><MoeBadge :color="status.plug === 'on' ? 'success' : 'default'">{{ label(status.plug) }}</MoeBadge></div><MoeButton variant="light" size="sm" :disabled="refreshing || !status.plug_configured" @click="refreshPlug">{{ refreshing ? '读取中…' : '刷新插座状态' }}</MoeButton><p v-if="admin && status.ssh_error" class="field-error">{{ status.ssh_error }}</p><p v-if="admin && status.mod_error && !ready" class="panel-note">{{ status.mod_error }}</p></MoeCard></div></div>
+            <div class="overview-grid"><div class="overview-primary"><MoeCard title="在线玩家" :description="status.online ? `${status.online} 位玩家正在服务器中` : '邀请朋友，一起填满这个世界'"><div v-if="status.players?.length" class="player-list"><div v-for="player in status.players" :key="player.uuid" class="player-item"><span class="player-avatar">{{ player.name.slice(0, 1).toUpperCase() }}</span><strong>{{ player.name }}</strong><MoeBadge color="success">在线</MoeBadge></div></div><MoeEmptyState v-else :title="ready ? '现在还没有玩家' : '服务器尚未就绪'" :description="ready ? '复制右侧的连接地址，邀请朋友加入。' : '开服后会实时显示在线玩家。'" icon="user" /></MoeCard><MoeCard v-if="status.minecraft_version" class="version-card"><span>运行版本</span><div><MoeBadge>Minecraft {{ status.minecraft_version }}</MoeBadge><MoeBadge v-if="status.forge_version">Forge {{ status.forge_version }}</MoeBadge><MoeBadge v-else-if="status.neoforge_version">NeoForge {{ status.neoforge_version }}</MoeBadge><MoeBadge>Command API {{ status.mod_version }}</MoeBadge></div></MoeCard></div><div class="overview-secondary"><MoeCard title="连接地址"><div v-for="address in [{ name: '局域网', value: status.server_lan_address }, { name: '公网', value: status.server_address }].filter(item => item.value)" :key="address.name" class="address-item"><span>{{ address.name }}</span><code>{{ address.value }}</code><MoeButton icon-only variant="light" color="default" :aria-label="`复制${address.name}地址`" @click="copyAddress(address.value!)"><MoeIcon name="copy" /></MoeButton></div><p class="panel-note">{{ status.server_address ? '外网玩家使用公网地址加入。' : '外网玩家请使用管理员提供的游戏地址。' }}</p></MoeCard><MoeCard title="连接状态"><div class="connection-row"><span>笔记本 SSH</span><MoeBadge :color="status.host === 'online' ? 'success' : 'default'">{{ label(status.host) }}</MoeBadge></div><div class="connection-row"><span>Minecraft 容器</span><MoeBadge :color="status.container === 'running' ? 'success' : 'default'">{{ label(status.container) }}</MoeBadge></div><div class="connection-row"><span>智能插座</span><MoeBadge :color="status.plug === 'on' ? 'success' : 'default'">{{ label(status.plug) }}</MoeBadge></div><p v-if="admin && status.ssh_error" class="field-error">{{ status.ssh_error }}</p><p v-if="admin && status.mod_error && !ready" class="panel-note">{{ status.mod_error }}</p></MoeCard></div></div>
+            <PlugPower v-if="status.plug_meter" :key="status.plug_meter" :sample="status.plug_power" :connected="connected" :minute="Math.floor(clock / 60000)" />
           </template>
           <template v-else-if="page === 'console' && admin"><MoeTabs v-model="consoleTab" label="控制台内容" :items="[{ value: 'logs', label: '实时日志' }, { value: 'commands', label: '命令终端' }]" variant="segmented"><template #logs><LogViewer :lines="logs" @reload="loadLogs" /></template><template #commands><Console /></template></MoeTabs></template>
           <template v-else-if="page === 'connections' && admin"><div class="settings-stack"><SSHSettings /><PlugSettings /></div></template>

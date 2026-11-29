@@ -1,9 +1,38 @@
+import hashlib
+import time
+
+import requests
 from miio import MiotDevice
 from miio.exceptions import DeviceException
 from mihome_ctl.connector import QrCodeXiaomiCloudConnector
 from mihome_ctl.core.cloudapi import api
-import time
-import requests
+
+
+POWER_PROPERTIES = {"cuco.plug.v3": (11, 2)}
+
+
+def meter_key(model, *identity):
+    if model in POWER_PROPERTIES:
+        return hashlib.sha256(":".join((model, *identity)).encode()).hexdigest()
+
+
+def switch_value(result):
+    value = result.get("value")
+    if type(value) is not bool:
+        raise DeviceException("MIoT switch state is not boolean")
+    return value
+
+
+def decode_sample(results, switch, meter):
+    if not isinstance(results, list):
+        raise DeviceException("Invalid MIoT property result")
+    properties = {(item.get("siid"), item.get("piid")): item for item in results}
+    on = switch_value(Plug.check([properties.get(switch, {})]))
+    power = properties.get(meter, {})
+    watts = power.get("value")
+    if power.get("code") != 0 or type(watts) not in (int, float) or not 0 <= watts <= 10000:
+        watts = None
+    return on, watts
 
 
 def wait_for_scan(connector, stopped):
@@ -33,6 +62,8 @@ class Plug:
         self.token = token
         self.siid = int(siid)
         self.piid = int(piid)
+        self.power_property = POWER_PROPERTIES.get(model)
+        self.meter_key = meter_key(model, "local", ip, token)
 
     @staticmethod
     def check(response):
@@ -41,11 +72,14 @@ class Plug:
         return response[0]
 
     def status(self):
-        result = self.check(self.device.get_property_by(self.siid, self.piid))
-        value = result.get("value")
-        if not isinstance(value, bool):
-            raise DeviceException("MIoT switch state is not boolean")
-        return value
+        return switch_value(self.check(self.device.get_property_by(self.siid, self.piid)))
+
+    def sample(self):
+        if self.power_property is None:
+            return self.status(), None
+        switch = (self.siid, self.piid)
+        params = [{"did": f"{siid}-{piid}", "siid": siid, "piid": piid} for siid, piid in (switch, self.power_property)]
+        return decode_sample(self.device.send("get_properties", params), switch, self.power_property)
 
     def on(self):
         self.check(self.device.set_property_by(self.siid, self.piid, True))
@@ -54,8 +88,10 @@ class Plug:
 class CloudPlug:
     token = ""
 
-    def __init__(self, did, region, siid, piid, user_id, security, service_token):
+    def __init__(self, did, region, siid, piid, user_id, security, service_token, model=None):
         self.did, self.region, self.siid, self.piid = did, region, siid, piid
+        self.power_property = POWER_PROPERTIES.get(model)
+        self.meter_key = meter_key(model, "cloud", region, did)
         self.connector = QrCodeXiaomiCloudConnector()
         self.connector.userId = user_id
         self.connector._ssecurity = security
@@ -68,20 +104,23 @@ class CloudPlug:
 
         self.connector._session.request = bounded
 
-    def request(self, operation, value=None):
-        prop = {"did": self.did, "siid": self.siid, "piid": self.piid}
-        if operation == "set":
-            prop["value"] = value
-        response = api(self.connector, self.region, f"/miotspec/prop/{operation}", {"params": [prop]})
+    def request(self, operation, params):
+        response = api(self.connector, self.region, f"/miotspec/prop/{operation}", {"params": params})
         if not isinstance(response, dict) or response.get("code") != 0:
             raise DeviceException("米家云请求失败，账号会话可能已失效，请重新扫码")
-        return Plug.check(response.get("result"))
+        return response.get("result")
 
     def status(self):
-        value = self.request("get").get("value")
-        if not isinstance(value, bool):
-            raise DeviceException("米家云返回的开关状态无效")
-        return value
+        params = [{"did": self.did, "siid": self.siid, "piid": self.piid}]
+        return switch_value(Plug.check(self.request("get", params)))
+
+    def sample(self):
+        if self.power_property is None:
+            return self.status(), None
+        switch = (self.siid, self.piid)
+        params = [{"did": self.did, "siid": siid, "piid": piid} for siid, piid in (switch, self.power_property)]
+        return decode_sample(self.request("get", params), switch, self.power_property)
 
     def on(self):
-        self.request("set", True)
+        params = [{"did": self.did, "siid": self.siid, "piid": self.piid, "value": True}]
+        Plug.check(self.request("set", params))
