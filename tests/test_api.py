@@ -40,6 +40,30 @@ class ApiTests(unittest.TestCase):
     def headers(self):
         return {"Origin": "http://testserver", "X-CSRF-Token": self.client.cookies.get("mc_csrf", "")}
 
+    def test_event_stream_orders_snapshot_and_drops_buffered_logs_on_revocation(self):
+        async def check_stream():
+            main.state["host"] = "unknown"
+
+            async def subscribe():
+                if main.admin_listeners:
+                    main.set_state({"host": "online"})
+
+            with patch.object(main, "sync_log_subscription", subscribe):
+                response = await main.events(None, logs=True, current={"id": 1, "role": "admin", "expires_at": time.time() + 5})
+                stream = response.body_iterator
+                try:
+                    self.assertIn('"host": "unknown"', await anext(stream))
+                    self.assertIn('"host": "online"', await anext(stream))
+                    main.publish("log", {"line": "buffered"}, admin_only=True)
+                    main.disconnect_user(1)
+                    self.assertEqual(await anext(stream), main.SESSION_REVOKED)
+                    with self.assertRaises(StopAsyncIteration):
+                        await anext(stream)
+                finally:
+                    await stream.aclose()
+
+        self.client.portal.call(check_stream)
+
     def test_first_run_setup_creates_admin_and_starts_session(self):
         with db.connect() as conn:
             conn.execute("DELETE FROM users")

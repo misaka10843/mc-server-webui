@@ -112,10 +112,13 @@ const progress = computed(() => {
   const phase = autoStop ? automaticPhase.value : task?.status
   if ((kind !== "start" && kind !== "shutdown") || (phase !== "running" && phase !== "complete" && phase !== "failed")) return null
   const stopping = kind === "shutdown"
+  const plugOff = status.value.plug === "off"
   return {
     id: autoStop ? "automatic-shutdown" : task?.id,
     title: stopping ? "关机进度" : "开服进度",
-    detail: autoStop ? (phase === "complete" ? "插座已断电" : phase === "failed" ? status.value.shutdown_error || "自动关机未完成" : status.value.shutdown === "preparing" ? "正在保存世界并停止游戏" : "关机请求已发送") : task!.detail,
+    detail: stopping && phase === "complete" && plugOff ? "主机已离线，插座已断电"
+      : autoStop ? (phase === "complete" ? "关机已完成" : phase === "failed" ? status.value.shutdown_error || "自动关机未完成" : status.value.shutdown === "preparing" ? "正在保存世界并停止游戏" : "关机请求已发送")
+      : task!.detail,
     phase,
     steps: stopping ? stopSteps : steps,
     index: stopping ? (status.value.shutdown === "poweroff_requested" ? (status.value.host === "online" ? 1 : 2) : 0) : steps.findIndex(step => step.value === startStep.value),
@@ -198,7 +201,10 @@ async function lifecycle(path: string) {
   busy.value = true; error.value = ""; notice.value = ""
   try {
     const result = await apiRequest<{ id: string }>(`/api/v1/${path}`, { method: "POST" })
-    operation.value = await apiRequest<Operation>(`/api/v1/operations/${result.id}`)
+    if (operation.value?.id !== result.id) {
+      const kind = path === "server/start" ? "start" : "shutdown"
+      operation.value = { id: result.id, kind, status: "running", detail: kind === "start" ? "正在准备开服" : "正在准备关机" }
+    }
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
     if (soundEnabled.value && progress.value?.phase !== "running") void sounds.play("error")
@@ -266,7 +272,7 @@ onUnmounted(() => { sounds.close(); source?.close(); if (clockTimer) clearInterv
       <div class="dashboard-main"><header class="topbar"><span class="topbar-location">控制台 <span>/</span> {{ heading.title }}</span><div class="topbar-actions"><span class="live-label"><i :class="{ connected }"></i>{{ connected ? '实时连接' : '正在重连' }}</span><MoeButton icon-only variant="light" color="default" :aria-label="theme === 'light' ? '切换深色主题' : '切换浅色主题'" @click="theme = theme === 'light' ? 'dark' : 'light'"><MoeIcon :name="theme === 'light' ? 'moon' : 'sun'" /></MoeButton><MoeButton class="mobile-logout" icon-only variant="light" color="default" aria-label="退出登录" @click="logout"><MoeIcon name="logout" /></MoeButton></div></header>
         <main class="page-content"><MoePageHeading :title="heading.title" :description="heading.description" /><MoeAlert v-if="error" class="page-feedback" title="操作未完成" color="danger" announce>{{ error }}</MoeAlert><MoeAlert v-else-if="notice" class="page-feedback" :title="notice" color="success" announce />
           <template v-if="page === 'overview'">
-            <section class="server-hero" :data-ready="ready"><div class="hero-content"><MoeBadge :color="ready ? 'success' : running ? 'info' : 'default'"><span class="status-dot"></span>{{ shuttingDown || (running && operation?.kind === 'shutdown') ? '正在关闭' : ready ? '正在运行' : running ? '启动中' : '按需开服' }}</MoeBadge><h2>{{ summary.title }}</h2><p>{{ summary.text }}</p><div class="hero-actions"><MoeButton v-if="needsSetup && admin" @click="page = 'connections'">配置设备 <MoeIcon name="arrow-right" /></MoeButton><MoeButton v-else :disabled="startDisabled" size="lg" @click="lifecycle('server/start')">{{ ready ? '服务器运行中' : running ? '正在启动…' : '启动服务器' }}<MoeIcon v-if="!ready && !running" name="arrow-right" /></MoeButton><MoeButton v-if="admin && ready" variant="bordered" color="default" :disabled="busy || running || shuttingDown" @click="confirmShutdown = true">正常关机</MoeButton><span v-if="running && elapsed" class="hero-elapsed">已用时 {{ elapsed }}</span></div></div><MoeButton class="hero-sound" variant="light" color="default" size="sm" :aria-pressed="soundEnabled" @click="togglePowerSound">音效{{ soundEnabled ? '已开' : '已关' }}</MoeButton>
+            <section class="server-hero" :data-ready="ready"><div class="hero-content"><MoeBadge :color="ready ? 'success' : running ? 'info' : 'default'"><span class="status-dot"></span>{{ shuttingDown || (running && operation?.kind === 'shutdown') ? '正在关闭' : ready ? '正在运行' : running ? '启动中' : '按需开服' }}</MoeBadge><h2>{{ summary.title }}</h2><p>{{ summary.text }}</p><div class="hero-actions"><MoeButton v-if="needsSetup && admin" @click="page = 'connections'">配置设备 <MoeIcon name="arrow-right" /></MoeButton><MoeButton v-else :disabled="startDisabled" size="lg" @click="lifecycle('server/start')">{{ ready ? '服务器运行中' : running ? '正在启动…' : '启动服务器' }}<MoeIcon v-if="!ready && !running" name="arrow-right" /></MoeButton><MoeButton v-if="admin && ready" variant="bordered" color="default" :disabled="busy || running || shuttingDown || !connected" @click="confirmShutdown = true">正常关机</MoeButton><span v-if="running && elapsed" class="hero-elapsed">已用时 {{ elapsed }}</span></div></div><MoeButton class="hero-sound" variant="light" color="default" size="sm" :aria-pressed="soundEnabled" @click="togglePowerSound">音效{{ soundEnabled ? '已开' : '已关' }}</MoeButton>
               <PowerProgress v-if="progress" v-bind="progress" />
             </section>
             <MoeAlert v-if="status.shutdown === 'failed'" title="关机已暂停" color="warning" class="page-feedback">{{ status.shutdown_error || '上一次关机未完成，请检查连接。' }}<template v-if="admin" #actions><MoeButton variant="light" size="sm" @click="page = 'automation'">查看关机设置</MoeButton></template></MoeAlert>

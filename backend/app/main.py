@@ -38,6 +38,7 @@ agent_send_lock = asyncio.Lock()
 agent_connect_lock = asyncio.Lock()
 state = {"host": "unknown", "minecraft": "unknown", "plug": "unknown"}
 logger = logging.getLogger(__name__)
+SESSION_REVOKED = 'event: session\ndata: {"status":"revoked"}\n\n'
 plug: Plug | None = None
 plug_lock = asyncio.Lock()
 operation_lock = asyncio.Lock()
@@ -124,12 +125,19 @@ def publish(event: str, payload: dict, *, admin_only=False):
         if admin_only and queue not in admin_listeners:
             continue
         if queue.full():
-            listeners.discard(queue)
-            admin_listeners.discard(queue)
+            close_event_queue(queue)
             continue
         queue.put_nowait(message)
     if had_admin and not admin_listeners:
         asyncio.create_task(sync_log_subscription())
+
+
+def close_event_queue(queue, event=None):
+    listeners.discard(queue)
+    admin_listeners.discard(queue)
+    while not queue.empty():
+        queue.get_nowait()
+    queue.put_nowait(event)
 
 
 @asynccontextmanager
@@ -763,7 +771,7 @@ async def run_shutdown(operation_id: str):
             if state.get("shutdown") == "failed":
                 raise RuntimeError(state.get("shutdown_error") or "关机未完成")
             if ssh_host is not None and state.get("host") != "online" and state.get("shutdown") == "poweroff_requested":
-                update_operation(operation_id, "complete", "关机请求已发送，SSH 已断开；插座断电状态可手动刷新确认")
+                update_operation(operation_id, "complete", "主机已离线，插座状态会自动更新")
                 break
             if state.get("shutdown") == "off" and state.get("plug") == "off":
                 update_operation(operation_id, "complete", "插座已断电")
@@ -985,11 +993,7 @@ def list_users(current=Depends(admin)):
 def disconnect_user(user_id: int):
     for queue, owner in tuple(listener_users.items()):
         if owner == user_id:
-            listeners.discard(queue)
-            admin_listeners.discard(queue)
-            if queue.full():
-                queue.get_nowait()
-            queue.put_nowait('event: session\ndata: {"status":"revoked"}\n\n')
+            close_event_queue(queue, SESSION_REVOKED)
 
 
 @app.put("/api/v1/admin/users/{user_id}")
@@ -1037,23 +1041,37 @@ async def change_password(data: PasswordChange, request: Request, current=Depend
 @app.get("/api/v1/events")
 async def events(request: Request, logs: bool = False, current=Depends(user)):
     queue = asyncio.Queue(maxsize=128)
+    snapshot = f"event: status\ndata: {json.dumps(state)}\n\n"
     listeners.add(queue)
     listener_users[queue] = current["id"]
     is_admin = current["role"] == "admin" and logs
-    if is_admin:
-        admin_listeners.add(queue)
-        await sync_log_subscription()
     async def stream():
         try:
-            yield f"event: status\ndata: {json.dumps(state)}\n\n"
-            while queue in listeners:
-                if time.time() >= current["expires_at"]:
+            if is_admin and queue in listeners:
+                admin_listeners.add(queue)
+                await sync_log_subscription()
+            if queue in listeners and time.time() < current["expires_at"]:
+                yield snapshot
+            while True:
+                remaining = current["expires_at"] - time.time()
+                if remaining <= 0:
                     yield 'event: session\ndata: {"status":"expired"}\n\n'
                     break
                 try:
-                    yield await asyncio.wait_for(queue.get(), timeout=20)
+                    message = await asyncio.wait_for(queue.get(), timeout=min(20, remaining))
                 except TimeoutError:
-                    yield ": heartbeat\n\n"
+                    if remaining > 20:
+                        yield ": heartbeat\n\n"
+                    continue
+                if message == SESSION_REVOKED:
+                    yield message
+                    break
+                if message is None:
+                    break
+                if queue not in listeners:
+                    continue
+                if time.time() < current["expires_at"]:
+                    yield message
         finally:
             listeners.discard(queue)
             listener_users.pop(queue, None)
