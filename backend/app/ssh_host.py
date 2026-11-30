@@ -21,11 +21,11 @@ DISCONNECTED_MOD = {**dict.fromkeys(MOD_FIELDS), "minecraft": "unknown", "player
 
 
 def connection_options(config):
-    keys = [asyncssh.import_private_key(config["private_key"])] if config.get("private_key") else []
+    keys = [asyncssh.import_private_key(config["private_key"])] if config.get("private_key") else None
     return dict(host=config["host"], port=config["port"], username=config["username"],
                 password=config.get("password") or None, client_keys=keys,
                 known_hosts=([asyncssh.import_public_key(config["host_key"])], [], []),
-                agent_path=None, config=None, connect_timeout=10, login_timeout=15,
+                agent_path=None, agent_identities=None, config=None, connect_timeout=10, login_timeout=15,
                 keepalive_interval=15, keepalive_count_max=3)
 
 
@@ -96,19 +96,24 @@ class SSHHost:
     async def run(self):
         delay = 1
         while True:
+            phase = "SSH 连接"
             try:
                 async with asyncssh.connect(**connection_options(self.config)) as connection:
                     self.connection = connection
                     boot = await self.execute("cat", "/proc/sys/kernel/random/boot_id")
                     self.publish({"host": "online", "host_boot_id": boot, "ssh_error": None})
+                    phase = "检查 Minecraft 容器"
                     data = await self.refresh_container()
                     if boot != self.seen_boot:
                         self.seen_boot = boot
                         if not self.automation_active and data["State"]["Status"] in ("exited", "created") and self.state.get("shutdown") not in ("preparing", "poweroff_requested"):
+                            phase = "启动 Minecraft 容器"
                             await self.execute("docker", "start", self.config["container"])
                             await self.refresh_container()
                     delay = 1
+                    phase = "建立 command-api SSH 隧道"
                     tunnel = await connection.forward_local_port("127.0.0.1", 0, "127.0.0.1", self.config["mod_port"])
+                    phase = "维持 SSH 和 Docker 事件连接"
                     try:
                         async with asyncio.TaskGroup() as group:
                             group.create_task(self.watch_mod(tunnel.get_port()))
@@ -120,8 +125,26 @@ class SSHHost:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("SSH host connection unavailable: %s", type(exc).__name__)
-                self.publish({"ssh_error": "SSH 连接中断或检查失败，请检查地址、认证、主机密钥和 Docker 权限"})
+                if isinstance(exc, asyncssh.PermissionDenied):
+                    reason = "认证被拒绝，请检查 SSH 用户名及密码或私钥。"
+                elif isinstance(exc, asyncssh.HostKeyNotVerifiable):
+                    reason = "主机密钥不匹配，请确认笔记本身份后重新保存连接。"
+                elif isinstance(exc, PermissionError):
+                    reason = "WebUI 容器被拒绝访问本地资源，请检查容器用户的文件权限。"
+                elif isinstance(exc, (TimeoutError, OSError)):
+                    reason = "连接超时或网络不可达，请检查笔记本是否在线、IP 和 SSH 端口。"
+                elif isinstance(exc, RuntimeError) and phase in ("检查 Minecraft 容器", "启动 Minecraft 容器"):
+                    detail = str(exc).lower()
+                    if "permission denied" in detail:
+                        reason = "SSH 已连通，但该用户没有 Docker 访问权限。"
+                    elif "no such" in detail:
+                        reason = "找不到 Minecraft 容器，请核对连接设置中的容器名。"
+                    else:
+                        reason = "Docker 命令执行失败，请在连接设置中运行「测试连接」。"
+                else:
+                    reason = f"连接中断（{type(exc).__name__}）。"
+                logger.warning("SSH host connection unavailable during %s: %s", phase, type(exc).__name__)
+                self.publish({"ssh_error": f"{phase}失败。{reason}"})
             finally:
                 self.connection = None
                 self.mod = None

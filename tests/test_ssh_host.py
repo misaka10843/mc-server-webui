@@ -1,6 +1,7 @@
 import asyncio
 import json
 import unittest
+from unittest.mock import patch
 
 import asyncssh
 from websockets.asyncio.server import serve
@@ -119,3 +120,10 @@ class SSHHostTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncssh.HostKeyNotVerifiable):
             async with asyncssh.connect(**connection_options(config)):
                 self.fail("Untrusted server was accepted")
+
+    async def test_password_login_does_not_read_default_identity_files(self):
+        with patch("asyncssh.connection.load_default_keypairs", side_effect=PermissionError), patch(
+            "asyncssh.connection.load_default_identities", side_effect=PermissionError
+        ):
+            async with asyncssh.connect(**connection_options(self.config)) as connection:
+                self.assertFalse(connection.is_closed())

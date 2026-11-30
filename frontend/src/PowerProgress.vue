@@ -29,7 +29,7 @@ defineProps<{
 .power-progress { grid-column: 1 / -1; min-width: 0; padding: 16px 20px; border: 1px solid var(--moe-line); border-radius: 16px; background: var(--moe-surface); }
 header { display: flex; gap: 14px; align-items: center; }
 header p { margin: 4px 0 0; font-size: .83rem; color: var(--moe-muted); }
-ol { display: grid; grid-auto-columns: 1fr; grid-auto-flow: column; gap: 8px; padding: 0; margin: 16px 0 0; list-style: none; }
+ol { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 8px; padding: 0; margin: 16px 0 0; list-style: none; }
 li { display: flex; align-items: center; gap: 7px; padding-block: 9px 2px; border-top: 2px solid var(--moe-line); font-size: .78rem; color: var(--moe-muted); }
 li[data-state="done"], li[data-state="running"] { border-color: var(--moe-primary); color: var(--moe-primary); }
 .step-dot { width: 16px; height: 16px; flex: 0 0 16px; display: grid; place-items: center; border-radius: 50%; background: var(--moe-accent); }
@@ -48,6 +48,6 @@ li[data-state="failed"] { border-color: currentColor; }
 @keyframes signal { 0%, 85%, 100% { opacity: .25; } 30%, 65% { opacity: 1; } }
 @keyframes step-pulse { 0% { box-shadow: 0 0 0 0 currentColor; } 100% { box-shadow: 0 0 0 8px transparent; } }
 @keyframes signal-error { 25%, 75% { transform: translateX(-3px); } 50% { transform: translateX(3px); } }
-@media (max-width: 600px) { ol { grid-auto-flow: row; gap: 4px; } li { border-top: 0; border-inline-start: 2px solid var(--moe-line); padding: 4px 8px; } }
+@media (max-width: 700px) { ol { grid-auto-flow: row; gap: 4px; } li { border-top: 0; border-inline-start: 2px solid var(--moe-line); padding: 4px 8px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
 </style>

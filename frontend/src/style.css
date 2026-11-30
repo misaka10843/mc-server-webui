@@ -136,9 +136,10 @@ code { font-family: 'Cascadia Code', Consolas, monospace; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; } }
 @media (max-width: 700px) { .mobile-logout { display: inline-flex; } .topbar-actions { gap: 5px; } }
 
-.server-hero { position: relative; align-items: start; background: linear-gradient(135deg, var(--moe-surface) 45%, var(--moe-accent)); }
-.hero-sound { justify-self: end; align-self: start; }
+.server-hero { grid-template-columns: minmax(0, 1fr); align-items: start; background: linear-gradient(135deg, var(--moe-surface) 45%, var(--moe-accent)); }
+.hero-diagnostic { grid-column: 1 / -1; }
+.hero-diagnostic p { margin: 0 0 .65rem; overflow-wrap: anywhere; }
+.hero-sound { white-space: nowrap; }
 @media (max-width: 700px) {
-  .server-hero { grid-template-columns: minmax(0, 1fr); }
-  .hero-sound { order: -1; }
+  .overview-secondary { grid-row: 1; }
 }
