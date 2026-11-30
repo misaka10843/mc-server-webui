@@ -124,13 +124,18 @@ const progress = computed(() => {
     index: stopping ? (status.value.shutdown === "poweroff_requested" ? (status.value.host === "online" ? 1 : 2) : 0) : steps.findIndex(step => step.value === startStep.value),
   } as const
 })
-watch([() => progress.value?.id, () => progress.value?.phase, connected], ([id, phase, online], [previousId, previousPhase, wasOnline]) => {
+const connectionProblem = computed(() => status.value.plug === "off" ? null : status.value.ssh_error || (!ready.value ? status.value.mod_error : null))
+watch([() => progress.value?.id, () => progress.value?.phase, connected, connectionProblem], ([id, phase, online, problem], [previousId, previousPhase, wasOnline, previousProblem]) => {
   if (!online) { sounds.stop(); return }
   if (!soundEnabled.value || !current.value) return
-  if (phase === "running") void sounds.play("connecting")
+  if (phase === "running" && problem) {
+    if (problem !== previousProblem) void sounds.play("error")
+    else sounds.stop()
+  }
+  else if (phase === "running") void sounds.play("connecting")
   else if (wasOnline && previousPhase === "running") {
     if (id === previousId && phase === "complete") void sounds.play("complete")
-    else if (id === previousId && phase === "failed") void sounds.play("error")
+    else if (id === previousId && phase === "failed" && !previousProblem) void sounds.play("error")
     else sounds.stop()
   }
 })
@@ -140,7 +145,7 @@ function togglePowerSound() {
   if (!soundEnabled.value) sounds.stop()
   else {
     sounds.unlock()
-    if (connected.value && progress.value?.phase === "running") void sounds.play("connecting")
+    if (connected.value && progress.value?.phase === "running" && !connectionProblem.value) void sounds.play("connecting")
   }
 }
 const summary = computed(() => {

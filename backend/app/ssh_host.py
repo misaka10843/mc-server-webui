@@ -47,6 +47,7 @@ class SSHHost:
         self.changed = asyncio.Event()
         self.seen_boot = None
         self.automation_active = False
+        self.wake_not_before = 0
         self.apply_policy(policy)
 
     def publish(self, values):
@@ -96,6 +97,10 @@ class SSHHost:
     async def run(self):
         delay = 1
         while True:
+            remaining = self.wake_not_before - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+                continue
             phase = "SSH 连接"
             try:
                 async with asyncssh.connect(**connection_options(self.config)) as connection:
@@ -143,8 +148,12 @@ class SSHHost:
                         reason = "Docker 命令执行失败，请在连接设置中运行「测试连接」。"
                 else:
                     reason = f"连接中断（{type(exc).__name__}）。"
-                logger.warning("SSH host connection unavailable during %s: %s", phase, type(exc).__name__)
-                self.publish({"ssh_error": f"{phase}失败。{reason}"})
+                operation = self.state.get("operation") or {}
+                waiting = (phase == "SSH 连接" and isinstance(exc, (ConnectionError, TimeoutError))
+                           and operation.get("kind") == "start" and operation.get("status") == "running")
+                if not waiting:
+                    logger.warning("SSH host connection unavailable during %s: %s", phase, type(exc).__name__)
+                    self.publish({"ssh_error": f"{phase}失败。{reason}"})
             finally:
                 self.connection = None
                 self.mod = None

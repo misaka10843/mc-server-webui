@@ -732,6 +732,9 @@ async def run_start(operation_id: str):
                 update_operation(operation_id, "running", "正在开启插座")
                 async with plug_lock:
                     await asyncio.to_thread(plug.on)
+                if ssh_host is not None:
+                    ssh_host.wake_not_before = time.monotonic() + 20
+                    set_state({"ssh_error": None, "mod_error": None})
             set_state({"plug": "on", "shutdown": "none"})
         deadline = asyncio.get_running_loop().time() + 900
         while state["minecraft"] != "ready":
@@ -745,7 +748,7 @@ async def run_start(operation_id: str):
             if state["host"] == "online":
                 detail = "主机已上线，正在等待 Minecraft 就绪"
             else:
-                detail = "正在等待 Ubuntu 启动"
+                detail = "正在等待笔记本启动并开放 SSH"
             update_operation(operation_id, "running", detail)
             state_changed.clear()
             remaining = deadline - asyncio.get_running_loop().time()
