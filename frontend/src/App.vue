@@ -13,7 +13,8 @@ import MoePageHeading from "@moetopia/ui/components/PageHeading"
 import MoeProgress from "@moetopia/ui/components/Progress"
 import MoeProvider from "@moetopia/ui/components/Provider"
 import MoeSidebar from "@moetopia/ui/components/Sidebar"
-import MoeSteps from "@moetopia/ui/components/Steps"
+import PowerProgress from "./PowerProgress.vue"
+import { powerSound } from "./powerSound"
 import MoeTabs from "@moetopia/ui/components/Tabs"
 import { apiFetch, apiRequest } from "./api"
 
@@ -51,6 +52,8 @@ const setupRequired = ref(false)
 const initializing = ref(true)
 const authBusy = ref(false)
 const busy = ref(false)
+const soundEnabled = ref(localStorage.getItem("mcweb-power-sound") !== "off")
+const sounds = powerSound()
 const error = ref("")
 const notice = ref("")
 const connected = ref(false)
@@ -93,10 +96,54 @@ const ready = computed(() => status.value.minecraft === "ready")
 const startDisabled = computed(() => busy.value || running.value || ready.value || shuttingDown.value || needsSetup.value || !connected.value)
 const startStep = computed(() => ready.value ? "ready" : status.value.host === "online" ? status.value.container === "running" ? "loading" : "container" : status.value.plug === "on" ? "host" : "plug")
 const steps = [{ value: "plug", label: "插座供电" }, { value: "host", label: "笔记本上线" }, { value: "container", label: "启动容器" }, { value: "loading", label: "加载世界" }, { value: "ready", label: "可以加入" }]
+const stopSteps = [{ value: "save", label: "保存并停止游戏" }, { value: "host", label: "关闭笔记本" }, { value: "offline", label: "主机离线" }]
+const automaticPhase = ref<"running" | "complete" | "failed" | null>(null)
+watch(() => status.value.shutdown, shutdown => {
+  if (operation.value?.kind === "shutdown" && operation.value.status === "running") return
+  if (shutdown === "preparing" || shutdown === "poweroff_requested") automaticPhase.value = "running"
+  else if (automaticPhase.value === "running" && shutdown === "off") automaticPhase.value = "complete"
+  else if (automaticPhase.value === "running" && shutdown === "failed") automaticPhase.value = "failed"
+  else if (shutdown === "none") automaticPhase.value = null
+})
+const progress = computed(() => {
+  const task = operation.value
+  const autoStop = automaticPhase.value && task?.status !== "running"
+  const kind = autoStop ? "shutdown" : task?.kind
+  const phase = autoStop ? automaticPhase.value : task?.status
+  if ((kind !== "start" && kind !== "shutdown") || (phase !== "running" && phase !== "complete" && phase !== "failed")) return null
+  const stopping = kind === "shutdown"
+  return {
+    id: autoStop ? "automatic-shutdown" : task?.id,
+    title: stopping ? "关机进度" : "开服进度",
+    detail: autoStop ? (phase === "complete" ? "插座已断电" : phase === "failed" ? status.value.shutdown_error || "自动关机未完成" : status.value.shutdown === "preparing" ? "正在保存世界并停止游戏" : "关机请求已发送") : task!.detail,
+    phase,
+    steps: stopping ? stopSteps : steps,
+    index: stopping ? (status.value.shutdown === "poweroff_requested" ? (status.value.host === "online" ? 1 : 2) : 0) : steps.findIndex(step => step.value === startStep.value),
+  } as const
+})
+watch([() => progress.value?.id, () => progress.value?.phase, connected], ([id, phase, online], [previousId, previousPhase, wasOnline]) => {
+  if (!online) { sounds.stop(); return }
+  if (!soundEnabled.value || !current.value) return
+  if (phase === "running") void sounds.play("connecting")
+  else if (wasOnline && previousPhase === "running") {
+    if (id === previousId && phase === "complete") void sounds.play("complete")
+    else if (id === previousId && phase === "failed") void sounds.play("error")
+    else sounds.stop()
+  }
+})
+function togglePowerSound() {
+  soundEnabled.value = !soundEnabled.value
+  localStorage.setItem("mcweb-power-sound", soundEnabled.value ? "on" : "off")
+  if (!soundEnabled.value) sounds.stop()
+  else {
+    sounds.unlock()
+    if (connected.value && progress.value?.phase === "running") void sounds.play("connecting")
+  }
+}
 const summary = computed(() => {
   if (needsSetup.value) return { title: "先完成连接设置", text: admin.value ? "配置笔记本 SSH 和智能插座，就可以开始使用。" : "管理员完成连接设置后，即可在这里开服。" }
   if (shuttingDown.value) return { title: "服务器正在休息", text: status.value.host === "online" ? "正在保存世界并正常关闭，请稍候。" : "关机请求已发送，等待主机和插座完成关闭。" }
-  if (running.value) return { title: "正在准备你的世界", text: operation.value!.detail }
+  if (running.value) return { title: operation.value?.kind === "shutdown" ? "正在关闭服务器" : "正在准备你的世界", text: operation.value!.detail }
   if (ready.value) return { title: "世界已就绪", text: "服务器运行中，复制连接地址就可以加入。" }
   if (status.value.host === "online") return { title: "笔记本已上线", text: "Minecraft 正在准备中，可以在日志页面查看进度。" }
   if (status.value.shutdown === "off" || status.value.plug === "off") return { title: "服务器已休息", text: "准备好继续冒险了吗？点击开服即可唤醒服务器。" }
@@ -146,11 +193,16 @@ function subscribe() {
   source.onerror = () => { connected.value = false }
 }
 async function lifecycle(path: string) {
+  if (soundEnabled.value) sounds.unlock()
+  automaticPhase.value = null
   busy.value = true; error.value = ""; notice.value = ""
   try {
     const result = await apiRequest<{ id: string }>(`/api/v1/${path}`, { method: "POST" })
     operation.value = await apiRequest<Operation>(`/api/v1/operations/${result.id}`)
-  } catch (e) { error.value = e instanceof Error ? e.message : String(e) }
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+    if (soundEnabled.value && progress.value?.phase !== "running") void sounds.play("error")
+  }
   finally { busy.value = false; confirmShutdown.value = false }
 }
 async function copyAddress(address: string) {
@@ -198,7 +250,8 @@ onMounted(async () => {
   } catch (e) { error.value = e instanceof Error ? e.message : String(e) }
   finally { initializing.value = false }
 })
-onUnmounted(() => { source?.close(); if (clockTimer) clearInterval(clockTimer) })
+watch(current, user => { if (!user) sounds.stop() })
+onUnmounted(() => { sounds.close(); source?.close(); if (clockTimer) clearInterval(clockTimer) })
 </script>
 
 <template>
@@ -213,7 +266,9 @@ onUnmounted(() => { source?.close(); if (clockTimer) clearInterval(clockTimer) }
       <div class="dashboard-main"><header class="topbar"><span class="topbar-location">控制台 <span>/</span> {{ heading.title }}</span><div class="topbar-actions"><span class="live-label"><i :class="{ connected }"></i>{{ connected ? '实时连接' : '正在重连' }}</span><MoeButton icon-only variant="light" color="default" :aria-label="theme === 'light' ? '切换深色主题' : '切换浅色主题'" @click="theme = theme === 'light' ? 'dark' : 'light'"><MoeIcon :name="theme === 'light' ? 'moon' : 'sun'" /></MoeButton><MoeButton class="mobile-logout" icon-only variant="light" color="default" aria-label="退出登录" @click="logout"><MoeIcon name="logout" /></MoeButton></div></header>
         <main class="page-content"><MoePageHeading :title="heading.title" :description="heading.description" /><MoeAlert v-if="error" class="page-feedback" title="操作未完成" color="danger" announce>{{ error }}</MoeAlert><MoeAlert v-else-if="notice" class="page-feedback" :title="notice" color="success" announce />
           <template v-if="page === 'overview'">
-            <section class="server-hero" :data-ready="ready"><div class="hero-content"><MoeBadge :color="ready ? 'success' : running ? 'info' : 'default'"><span class="status-dot"></span>{{ ready ? '正在运行' : running ? '启动中' : shuttingDown ? '正在关闭' : '按需开服' }}</MoeBadge><h2>{{ summary.title }}</h2><p>{{ summary.text }}</p><div class="hero-actions"><MoeButton v-if="needsSetup && admin" @click="page = 'connections'">配置设备 <MoeIcon name="arrow-right" /></MoeButton><MoeButton v-else :disabled="startDisabled" size="lg" @click="lifecycle('server/start')">{{ ready ? '服务器运行中' : running ? '正在启动…' : '启动服务器' }}<MoeIcon v-if="!ready && !running" name="arrow-right" /></MoeButton><MoeButton v-if="admin && ready" variant="bordered" color="default" :disabled="busy || running || shuttingDown" @click="confirmShutdown = true">正常关机</MoeButton><span v-if="running && elapsed" class="hero-elapsed">已用时 {{ elapsed }}</span></div></div><div class="hero-emblem" aria-hidden="true"><MoeIcon name="grid" /><span>MINECRAFT</span></div><div v-if="running && operation?.kind === 'start'" class="hero-progress"><MoeSteps label="开服进度" :items="steps" :current="startStep" /></div></section>
+            <section class="server-hero" :data-ready="ready"><div class="hero-content"><MoeBadge :color="ready ? 'success' : running ? 'info' : 'default'"><span class="status-dot"></span>{{ shuttingDown || (running && operation?.kind === 'shutdown') ? '正在关闭' : ready ? '正在运行' : running ? '启动中' : '按需开服' }}</MoeBadge><h2>{{ summary.title }}</h2><p>{{ summary.text }}</p><div class="hero-actions"><MoeButton v-if="needsSetup && admin" @click="page = 'connections'">配置设备 <MoeIcon name="arrow-right" /></MoeButton><MoeButton v-else :disabled="startDisabled" size="lg" @click="lifecycle('server/start')">{{ ready ? '服务器运行中' : running ? '正在启动…' : '启动服务器' }}<MoeIcon v-if="!ready && !running" name="arrow-right" /></MoeButton><MoeButton v-if="admin && ready" variant="bordered" color="default" :disabled="busy || running || shuttingDown" @click="confirmShutdown = true">正常关机</MoeButton><span v-if="running && elapsed" class="hero-elapsed">已用时 {{ elapsed }}</span></div></div><MoeButton class="hero-sound" variant="light" color="default" size="sm" :aria-pressed="soundEnabled" @click="togglePowerSound">音效{{ soundEnabled ? '已开' : '已关' }}</MoeButton>
+              <PowerProgress v-if="progress" v-bind="progress" />
+            </section>
             <MoeAlert v-if="status.shutdown === 'failed'" title="关机已暂停" color="warning" class="page-feedback">{{ status.shutdown_error || '上一次关机未完成，请检查连接。' }}<template v-if="admin" #actions><MoeButton variant="light" size="sm" @click="page = 'automation'">查看关机设置</MoeButton></template></MoeAlert>
             <MoeAlert v-if="operation?.status === 'failed'" title="上次操作未完成" color="warning" class="page-feedback">{{ operation.detail }}</MoeAlert>
             <div class="metric-grid"><MoeCard><span class="metric-label">在线玩家</span><strong class="metric-value">{{ status.online ?? '—' }}<small> / {{ status.max_players ?? '—' }}</small></strong><span class="metric-hint">{{ ready ? status.online ? '有人正在探索世界' : '世界安静，等待下一次冒险' : '服务器就绪后显示' }}</span></MoeCard><MoeCard><span class="metric-label">服务器 TPS</span><strong class="metric-value">{{ status.tps?.toFixed(1) ?? '—' }}<small> / 20</small></strong><span class="metric-hint">{{ status.mspt == null ? '等待性能数据' : `${status.mspt.toFixed(1)} ms / tick` }}</span></MoeCard><MoeCard><span class="metric-label">游戏内存</span><strong class="metric-value">{{ memory }}</strong><MoeProgress v-if="status.memory_max" label="游戏内存使用" :value="memoryPercent" /><span v-else class="metric-hint">服务器就绪后显示</span></MoeCard><MoeCard><span class="metric-label">本次运行</span><strong class="metric-value metric-uptime">{{ uptime }}</strong><span class="metric-hint">{{ remaining ? `${remaining} 后进入关机流程` : status.policy_enabled ? '空闲时自动关机' : '自动关机未启用' }}</span></MoeCard></div>
