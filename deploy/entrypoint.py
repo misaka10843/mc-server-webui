@@ -1,4 +1,5 @@
 import os
+import pwd
 import sys
 from pathlib import Path
 
@@ -17,5 +18,6 @@ if os.geteuid() == 0:
     os.setgroups([])
     os.setgid(1000)
     os.setuid(1000)
+    os.environ["HOME"] = pwd.getpwuid(1000).pw_dir
 
 os.execvp(sys.argv[1], sys.argv[1:])

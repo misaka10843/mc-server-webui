@@ -6,6 +6,9 @@ import MoeCard from "@moetopia/ui/components/Card"
 import MoeInput from "@moetopia/ui/components/Input"
 
 type Suggestion = { text: string; start: number; end: number; tooltip?: string }
+const props = withDefaults(defineProps<{ instance?: string; completion?: boolean; playerCommand?: string }>(), {
+  instance: "minecraft", completion: true,
+})
 const input = ref("")
 const entries = ref<Suggestion[]>([])
 const active = ref(0)
@@ -20,7 +23,7 @@ let requestNumber = 0
 const composing = ref(false)
 
 async function request(path: string, payload: object) {
-  const response = await apiFetch(`/api/v1/admin/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
+  const response = await apiFetch(`/api/v1/admin/games/${encodeURIComponent(props.instance)}/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
   const result = await response.json()
   if (!response.ok) throw new Error(result.detail ?? "请求失败")
   return result
@@ -28,7 +31,7 @@ async function request(path: string, payload: object) {
 function completeLater() {
   if (timer) clearTimeout(timer)
   const seq = ++requestNumber
-  if (composing.value || !input.value) { entries.value = []; return }
+  if (!props.completion || composing.value || !input.value) { entries.value = []; return }
   timer = setTimeout(async () => {
     try {
       const cursor = inputElement()?.selectionStart ?? input.value.length
@@ -49,8 +52,8 @@ function apply() {
   entries.value = []
   nextTick(() => { inputElement()?.focus(); inputElement()?.setSelectionRange(item.start + item.text.length, item.start + item.text.length) })
 }
-async function send() {
-  const value = input.value.trim()
+async function send(command = input.value) {
+  const value = command.trim()
   if (!value || sending.value || composing.value) return
   entries.value = []
   input.value = ""
@@ -82,11 +85,15 @@ function keydown(event: KeyboardEvent) {
 </script>
 
 <template>
-  <MoeCard class="console" title="命令终端" description="以服务器控制台身份执行。Tab 补全，↑ ↓ 选择候选或历史命令。">
+  <MoeCard class="console" title="命令终端" :description="completion ? 'Tab 补全，↑ ↓ 选择候选或历史命令。' : '↑ ↓ 浏览历史命令。'">
     <div class="console-output" role="log" aria-label="命令输出"><div v-for="(line, index) in lines" :key="index">{{ line }}</div></div>
-    <div class="console-input"><MoeInput id="command-input" ref="field" v-model="input" label="输入命令" placeholder="例如 list、say 服务器即将休息" autocomplete="off" @keydown="keydown" @compositionstart="composing = true" @compositionend="composing = false; completeLater()" @click="completeLater" />
-      <MoeButton :disabled="sending || !input.trim()" @click="send">发送</MoeButton>
+    <div class="console-input"><MoeInput id="command-input" name="command" spellcheck="false" ref="field" v-model="input" label="输入命令" :placeholder="playerCommand ? `例如 ${playerCommand}…` : '例如 list…'" autocomplete="off" @keydown="keydown" @compositionstart="composing = true" @compositionend="composing = false; completeLater()" @click="completeLater" />
+      <MoeButton :disabled="sending || !input.trim()" @click="send()">发送</MoeButton>
     </div>
-    <ul v-if="entries.length" class="suggestions" role="listbox" aria-label="命令建议"><li v-for="(item, index) in entries" :key="`${item.start}-${item.end}-${item.text}`" :aria-selected="index === active" role="option" @mousedown.prevent="active = index; apply()">{{ item.text }} <small v-if="item.tooltip">{{ item.tooltip }}</small></li></ul>
+    <div v-if="playerCommand" class="form-actions">
+      <MoeButton type="button" variant="bordered" :disabled="sending" @click="send(playerCommand)">查询在线玩家</MoeButton>
+      <MoeButton type="button" variant="bordered" :disabled="sending" @click="send('save')">保存世界</MoeButton>
+    </div>
+    <ul v-if="entries.length" class="suggestions" aria-label="命令建议"><li v-for="(item, index) in entries" :key="`${item.start}-${item.end}-${item.text}`" ><button type="button" :data-active="index === active" @click="active = index; apply()">{{ item.text }} <small v-if="item.tooltip">{{ item.tooltip }}</small></button></li></ul>
   </MoeCard>
 </template>

@@ -73,16 +73,12 @@ class Automation:
             if rule.shutdown_after:
                 async with host.shutdown_lock:
                     if self.busy():
-                        detail += "，Minecraft 正在处理电源操作，保持开机"
+                        detail += "，有游戏正在处理电源操作，保持开机"
                     else:
-                        containers = await host.execute("docker", "ps", "--format", "{{.Names}}")
-                        blockers = set(containers.splitlines()) & {host.config["container"], *rule.protect_containers}
-                        if blockers or self.busy():
-                            reason = "、".join(sorted(blockers)) or "Minecraft 电源操作"
-                            detail += f"，{reason} 阻止关机"
+                        blockers = await host.poweroff(rule.protect_containers)
+                        if blockers:
+                            detail += f"，{'、'.join(blockers)} 阻止关机"
                         else:
-                            self.update({"shutdown": "poweroff_requested"})
-                            await host.poweroff()
                             detail += "，已请求关机"
             self.update({"automation": {"status": "complete", "detail": detail}})
         except Exception:

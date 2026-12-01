@@ -1,5 +1,9 @@
 import hashlib
+import json
+import math
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import requests
 from miio import MiotDevice
@@ -92,6 +96,7 @@ class CloudPlug:
         self.did, self.region, self.siid, self.piid = did, region, siid, piid
         self.power_property = POWER_PROPERTIES.get(model)
         self.meter_key = meter_key(model, "cloud", region, did)
+        self.energy_cache = None
         self.connector = QrCodeXiaomiCloudConnector()
         self.connector.userId = user_id
         self.connector._ssecurity = security
@@ -124,3 +129,27 @@ class CloudPlug:
     def on(self):
         params = [{"did": self.did, "siid": self.siid, "piid": self.piid, "value": True}]
         Plug.check(self.request("set", params))
+
+    def daily_energy(self):
+        now = int(time.time())
+        if self.energy_cache and now - self.energy_cache[0] < 300:
+            return self.energy_cache[1]
+        response = api(self.connector, self.region, "/v2/user/statistics", {
+            "did": self.did, "key": "11.1", "data_type": "stat_day_v3",
+            "time_start": now - 32 * 86400, "time_end": now + 60, "limit": 31,
+        })
+        if not isinstance(response, dict) or response.get("code") != 0 or not isinstance(response.get("result"), list):
+            raise DeviceException("米家云未返回有效的电量统计")
+        zone = ZoneInfo("Asia/Shanghai")
+        days = {}
+        for row in response["result"]:
+            values = json.loads(row["value"]) if isinstance(row["value"], str) else row["value"]
+            if not values:
+                continue
+            amount = float(values[0])
+            if math.isfinite(amount) and amount >= 0:
+                day = datetime.fromtimestamp(row["time"], zone).date().isoformat()
+                days[day] = amount / 100
+        result = {"today": datetime.fromtimestamp(now, zone).date().isoformat(), "days": days}
+        self.energy_cache = now, result
+        return result

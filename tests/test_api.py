@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 import threading
@@ -39,6 +40,109 @@ class ApiTests(unittest.TestCase):
 
     def headers(self):
         return {"Origin": "http://testserver", "X-CSRF-Token": self.client.cookies.get("mc_csrf", "")}
+
+    def test_selected_game_starts_only_its_container(self):
+        self.login("user")
+        host = MagicMock(connection=object())
+        host.shutdown_lock.locked.return_value = False
+        host.inspect = AsyncMock(side_effect=[{"State": {"Status": "exited"}}, {"State": {"Status": "running"}}])
+        host.execute = AsyncMock()
+        host.refresh_games = AsyncMock()
+        main.state["host"] = "online"
+        with patch.object(main, "ssh_host", host), patch.dict(main.game_instances, {"terraria": {"container": "terra", "name": "Terraria"}}):
+            self.assertEqual(self.client.post("/api/v1/games/unknown/start", headers=self.headers()).status_code, 404)
+            response = self.client.post("/api/v1/games/terraria/start", headers=self.headers())
+            self.assertEqual(response.status_code, 200)
+            operation = self.client.get("/api/v1/operations/" + response.json()["id"]).json()
+            self.assertEqual(operation["status"], "complete")
+            self.assertEqual(operation["instance"], "terraria")
+            host.execute.assert_awaited_once_with("docker", "start", "terra")
+
+    def test_game_catalog_is_admin_only_and_never_returns_control_token(self):
+        path = "/api/v1/admin/games"
+        game = {"id": "zomboid", "name": "僵毁", "container": "zomboid", "kind": "zomboid",
+                "address": "game.example:16261", "control_port": 27015, "control_token": "private-rcon"}
+        self.login("user")
+        self.assertEqual(self.client.get(path).status_code, 403)
+        self.client.post("/api/v1/auth/logout", headers=self.headers())
+        self.login("admin")
+        host = MagicMock(config={"container": "minecraft"}, connection=object())
+        host.shutdown_lock.locked.return_value = False
+        host.container_states = AsyncMock(return_value={"zomboid": "exited"})
+        host.game_logs = AsyncMock(return_value=["game log"])
+        with patch.object(main, "ssh_host", host), patch.dict(main.game_instances, {}, clear=True):
+            result = self.client.put(path, json=[game], headers=self.headers())
+            self.assertEqual(result.status_code, 200)
+            self.assertNotIn("private-rcon", result.text)
+            self.assertEqual(result.json()[0]["id"], "minecraft")
+            self.assertNotIn("control_token", result.json()[1])
+            self.assertTrue(result.json()[1]["control_configured"])
+            self.assertEqual(main.state["instance_containers"], {"zomboid": "exited"})
+            self.assertEqual(self.client.get(path + "/zomboid/logs").json(), {"lines": ["game log"]})
+            with patch("app.main.run_game_command", new_callable=AsyncMock, return_value=["players (0)"]) as command:
+                result = self.client.post(path + "/zomboid/commands", json={"input": "players"}, headers=self.headers())
+                self.assertEqual(result.json(), {"output": ["players (0)"]})
+                self.assertEqual(command.await_args.args[1]["control_token"], "private-rcon")
+            host.container_states.return_value = {"zomboid": "running"}
+            self.assertEqual(self.client.put(path, json=[], headers=self.headers()).status_code, 409)
+
+    def test_minecraft_player_addresses_are_saved_as_part_of_catalog(self):
+        self.login("admin")
+        primary = {"id": "minecraft", "name": "Minecraft", "kind": "minecraft", "container": "minecraft",
+                   "address": "play.example.net:25565", "lan_address": "192.168.101.41:25565"}
+        result = self.client.put("/api/v1/admin/games", json=[primary], headers=self.headers())
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(main.state["game_instances"][0]["address"], "play.example.net:25565")
+        self.assertNotIn("minecraft", main.game_instances)
+        with db.connect() as conn:
+            saved = conn.execute("SELECT config FROM game_catalog WHERE id=1").fetchone()[0]
+        self.assertIn("play.example.net:25565", saved)
+
+    def test_stop_instance_persists_target_and_never_powers_off_host(self):
+        self.login("admin")
+        host = MagicMock(connection=object(), shutdown_lock=asyncio.Lock())
+        container = {"Id": "terra"}
+        host.inspect = AsyncMock(return_value=container)
+        host.wait_stopped = AsyncMock()
+        host.refresh_games = AsyncMock()
+        game = {"container": "terra", "name": "Terraria", "kind": "terraria", "control_port": 7878, "control_token": "token"}
+        with patch.object(main, "ssh_host", host), patch.dict(main.game_instances, {"terraria": game}), patch("app.main.stop_game", new_callable=AsyncMock) as stop:
+            response = self.client.post("/api/v1/admin/games/terraria/stop", headers=self.headers())
+            self.assertEqual(response.status_code, 200)
+            operation = self.client.get("/api/v1/operations/" + response.json()["id"]).json()
+            self.assertEqual((operation["status"], operation["instance"]), ("complete", "terraria"))
+            stop.assert_awaited_once_with(host.connection, game)
+            host.wait_stopped.assert_awaited_once_with(container)
+            host.poweroff.assert_not_called()
+
+    def test_extra_game_sse_shares_one_log_stream(self):
+        async def check():
+            import asyncio
+            game = {"container": "terra", "control_token": ""}
+            host = MagicMock(connection=object())
+
+            async def follow(config, emit):
+                self.assertEqual(config, game)
+                emit("terra log")
+                await asyncio.Future()
+
+            host.follow_logs = AsyncMock(side_effect=follow)
+            main.state["host"] = "online"
+            user = {"id": 1, "role": "admin", "expires_at": time.time() + 5}
+            with patch.object(main, "ssh_host", host), patch.dict(main.game_instances, {"terraria": game}):
+                first = (await main.events(None, game_log="terraria", current=user)).body_iterator
+                second = (await main.events(None, game_log="terraria", current=user)).body_iterator
+                try:
+                    await anext(first)
+                    await anext(second)
+                    self.assertIn("terra log", await asyncio.wait_for(anext(first), 1))
+                    self.assertIn("terra log", await asyncio.wait_for(anext(second), 1))
+                    host.follow_logs.assert_awaited_once()
+                finally:
+                    await first.aclose()
+                    await second.aclose()
+
+        self.client.portal.call(check)
 
     def test_event_stream_orders_snapshot_and_drops_buffered_logs_on_revocation(self):
         async def check_stream():
@@ -209,8 +313,8 @@ class ApiTests(unittest.TestCase):
                 row = conn.execute("SELECT did, region, siid, piid, user_id, security, service_token FROM cloud_plug").fetchone()
             self.assertTrue(main.CloudPlug(**dict(row)).status())
 
-    def test_cloud_meter_updates_status_and_records_only_valid_power(self):
-        path = "/api/v1/server/plug/power"
+    def test_cloud_meter_reads_daily_energy_and_keeps_instant_power_separate(self):
+        path = "/api/v1/server/plug/energy"
         self.assertEqual(self.client.get(path).status_code, 401)
         self.login("user")
         plug = main.CloudPlug("plug", "cn", 2, 1, "123", "secret", "session", model="cuco.plug.v3")
@@ -222,14 +326,19 @@ class ApiTests(unittest.TestCase):
             self.client.portal.call(main.sample_plug)
             self.assertEqual(main.state["plug"], "on")
             self.assertEqual(main.state["plug_power"][1], 37.5)
-            self.assertEqual(self.client.get(path).json()["samples"], [main.state["plug_power"]])
             self.assertEqual(len(cloud.call_args.args[3]["params"]), 2)
             watts["code"] = -4001
             switch["value"] = False
             self.client.portal.call(main.sample_plug)
             self.assertEqual(main.state["plug"], "off")
             self.assertIsNone(main.state["plug_power"])
-            self.assertEqual(len(self.client.get(path).json()["samples"]), 1)
+            cloud.return_value = {"code": 0, "result": [{"time": 1795968000, "value": "[7]"}]}
+            result = self.client.get(path)
+            self.assertEqual(result.json()["days"], {"2026-11-30": 0.07})
+            self.assertEqual(cloud.call_args.args[2], "/v2/user/statistics")
+            calls = cloud.call_count
+            self.assertEqual(self.client.get(path).json(), result.json())
+            self.assertEqual(cloud.call_count, calls)
 
     def test_multiple_same_origin_addresses_and_cross_origin_rejection(self):
         credentials = {"username": "user", "password": "long-enough-password"}

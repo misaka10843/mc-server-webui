@@ -25,11 +25,15 @@ from .db import connect, initialize, passwords
 from .plug import CloudPlug, Plug, meter_key, wait_for_scan
 from .ssh_host import SSHHost, connection_options
 from .automation import Automation, AutomationRule
+from .game_control import minecraft_request, run_game_command, stop_game
+from .game_catalog import GameInstance, load_catalog, store_catalog
 import asyncssh
 import anyio
 
 listeners: set[asyncio.Queue] = set()
 admin_listeners: set[asyncio.Queue] = set()
+game_log_listeners = {}
+game_log_tasks = {}
 listener_users: dict[asyncio.Queue, int] = {}
 log_lines: deque[str] = deque(maxlen=5000)
 agent: WebSocket | None = None
@@ -49,13 +53,42 @@ start_attempts: dict[int, list[float]] = {}
 login_lock = threading.Lock()
 cloud_discoveries = {}
 ssh_host: SSHHost | None = None
+game_instances = {}
+
+
+def configure_games(host):
+    host.games = game_instances
+    if any(game["container"] == host.config["container"] for game in game_instances.values()):
+        raise ValueError("额外游戏实例不能与 Minecraft 使用同一容器")
+
+
+def public_games():
+    return [*([minecraft_instance()] if minecraft_enabled() else []), *(
+        {"id": game["id"], "name": game["name"], "kind": game["kind"], "address": game["address"], "lan_address": game["lan_address"],
+         "safe_stop": bool(game["control_port"] and game["control_token"]),
+         "command_enabled": bool(game["control_port"] and game["control_token"])}
+        for game in game_instances.values()
+    )]
+
+
+def minecraft_enabled():
+    return bool(ssh_host.config["container"]) if ssh_host else bool(os.environ.get("MCWEB_AGENT_TOKEN"))
+
+
+def minecraft_instance():
+    return {"id": "minecraft", "name": "Minecraft", "kind": "minecraft",
+            "address": state.get("server_address", ""), "lan_address": state.get("server_lan_address", ""),
+            "safe_stop": ssh_host is not None, "command_enabled": True}
 
 
 def set_state(values: dict):
     if any(state.get(key) != value for key, value in values.items()):
+        host_changed = "host" in values and state.get("host") != values["host"]
         state.update(values)
         state_changed.set()
         publish("status", state)
+        if host_changed and game_log_listeners:
+            sync_game_logs()
 
 
 async def read_plug():
@@ -74,11 +107,6 @@ def update_plug_status(on, **telemetry):
     set_state({"plug": "on" if on else "off", **telemetry})
 
 
-def record_power(key, sample):
-    with connect() as db:
-        db.execute("INSERT INTO plug_power VALUES (?,?,?) ON CONFLICT DO NOTHING", (key, *sample))
-
-
 async def sample_plug():
     async with plug_lock:
         if plug is None:
@@ -91,11 +119,6 @@ async def sample_plug():
             set_state({"plug": "unknown", "plug_power": None})
             return
         sample = [time.time(), watts] if watts is not None else None
-        if sample is not None:
-            try:
-                await asyncio.to_thread(record_power, plug.meter_key, sample)
-            except sqlite3.Error:
-                logger.exception("Could not record smart plug power")
         update_plug_status(on, plug_power=sample)
 
 
@@ -135,6 +158,8 @@ def publish(event: str, payload: dict, *, admin_only=False):
 def close_event_queue(queue, event=None):
     listeners.discard(queue)
     admin_listeners.discard(queue)
+    if game_log_listeners.pop(queue, None):
+        sync_game_logs()
     while not queue.empty():
         queue.get_nowait()
     queue.put_nowait(event)
@@ -149,10 +174,13 @@ async def lifespan(app: FastAPI):
     plug_lock = asyncio.Lock()
     operation_lock = asyncio.Lock()
     initialize()
-    state["server_lan_address"] = os.environ.get("MCWEB_LAN_SERVER_ADDRESS", "192.168.101.41:25565")
-    state["server_address"] = os.environ.get("MCWEB_SERVER_ADDRESS", "")
+    minecraft, catalog = load_catalog()
+    game_instances.clear()
+    game_instances.update(catalog)
+    state["server_lan_address"] = minecraft.get("lan_address", os.environ.get("MCWEB_LAN_SERVER_ADDRESS", "192.168.101.41:25565"))
+    state["server_address"] = minecraft.get("address", os.environ.get("MCWEB_SERVER_ADDRESS", ""))
     with connect() as db:
-        previous = db.execute("SELECT id, kind, status, detail, created_at FROM operations ORDER BY created_at DESC LIMIT 1").fetchone()
+        previous = db.execute("SELECT id, kind, status, detail, created_at, instance_id AS instance, failed_step FROM operations ORDER BY created_at DESC LIMIT 1").fetchone()
     state["operation"] = dict(previous) if previous else None
     keys = ("MCWEB_PLUG_IP", "MCWEB_PLUG_TOKEN", "MCWEB_PLUG_MODEL", "MCWEB_PLUG_SWITCH_SIID", "MCWEB_PLUG_SWITCH_PIID")
     with connect() as db:
@@ -167,8 +195,10 @@ async def lifespan(app: FastAPI):
         ssh_row = db.execute("SELECT config FROM ssh_host WHERE id=1").fetchone()
     if ssh_row:
         ssh_host = SSHHost(json.loads(ssh_row[0]), state, set_state, ssh_log, current_policy())
+        configure_games(ssh_host)
         await ssh_host.start()
     state.update({"ssh_configured": bool(ssh_row), "plug_configured": plug is not None,
+                  "game_instances": public_games(),
                   "plug": "unknown", "plug_meter": plug.meter_key if plug else None, "plug_power": None})
     monitor = asyncio.create_task(monitor_plug())
     automation_task = asyncio.create_task(automation.schedule())
@@ -177,6 +207,10 @@ async def lifespan(app: FastAPI):
     finally:
         automation_task.cancel()
         tasks = [automation_task]
+        for _, _, task in game_log_tasks.values():
+            task.cancel()
+            tasks.append(task)
+        game_log_tasks.clear()
         if automation.worker and not automation.worker.done():
             automation.worker.cancel()
             tasks.append(automation.worker)
@@ -271,7 +305,7 @@ class SSHConfig(SSHAddress):
     password: str = Field(default="", max_length=1024)
     private_key: str = Field(default="", max_length=32768)
     host_key: str = Field(default="", max_length=8192)
-    container: str = Field(default="minecraft", min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+    container: str = Field(default="", max_length=128, pattern=r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)?$")
     mod_port: int = Field(default=8766, ge=1, le=65535)
     mod_token: str = Field(default="", max_length=1024)
 
@@ -353,6 +387,169 @@ def ssh_log(line):
     publish("log", {"line": line}, admin_only=True)
 
 
+@app.get("/api/v1/admin/games")
+def get_games(current=Depends(admin)):
+    return [
+        *([{**minecraft_instance(), "container": ssh_host.config["container"] if ssh_host else "minecraft", "control_port": None}]
+          if minecraft_enabled() else []),
+        *(
+        {**{key: value for key, value in game.items() if key != "control_token"},
+         "control_configured": bool(game["control_token"])}
+        for game in game_instances.values()
+        ),
+    ]
+
+
+@app.put("/api/v1/admin/games")
+async def save_games(games: list[GameInstance], request: Request, current=Depends(admin)):
+    check_csrf(request, current)
+    minecraft = [game for game in games if game.id == "minecraft"]
+    if len(minecraft) > 1 or any(game.kind != "minecraft" for game in minecraft):
+        raise HTTPException(422, "Minecraft 主实例只能配置一次")
+    games = [game for game in games if game.id != "minecraft"]
+    if len(games) > 32:
+        raise HTTPException(422, "最多配置 32 个额外游戏实例")
+    async with operation_lock:
+        host = ssh_host
+        if current_operation or automation.running or (host and host.shutdown_lock.locked()):
+            raise HTTPException(409, "请等待当前电源操作或自动化任务结束")
+        if games and not host:
+            raise HTTPException(409, "请先保存笔记本 SSH 连接")
+        catalog = {}
+        containers = {host.config["container"]} if host else set()
+        for game in games:
+            if game.id in catalog or game.container in containers:
+                raise HTTPException(422, "实例 ID 或容器名已被使用")
+            item = game.model_dump()
+            item["address"] = game.address.strip()
+            item["lan_address"] = game.lan_address.strip()
+            previous = game_instances.get(game.id)
+            if not item["control_token"] and previous and previous["kind"] == game.kind and previous["container"] == game.container:
+                item["control_token"] = previous["control_token"]
+            if game.kind == "generic" or game.control_port is None:
+                item["control_token"] = ""
+            elif not item["control_token"]:
+                raise HTTPException(422, f"请填写 {game.name} 的控制密钥")
+            containers.add(game.container)
+            catalog[game.id] = item
+        removed = [old for old in game_instances.values() if old["container"] not in containers]
+        targets_changed = {key: value["container"] for key, value in catalog.items()} != {
+            key: value["container"] for key, value in game_instances.items()
+        }
+        if removed and (not host or not host.connection):
+            raise HTTPException(409, "笔记本离线，无法确认被移除的容器已停止")
+        observed = None
+        if targets_changed and host and host.connection:
+            try:
+                observed = await host.container_states()
+            except (OSError, RuntimeError, asyncssh.Error) as exc:
+                if removed:
+                    raise HTTPException(502, "无法确认被移除的容器已停止") from exc
+                logger.warning("Could not read container states for updated catalog: %s", type(exc).__name__)
+        if observed is not None:
+            for old in removed:
+                if observed.get(old["container"]) not in (None, "created", "exited"):
+                    raise HTTPException(409, f"请先停止 {old['name']} 再移除实例")
+        if host and host.shutdown_lock.locked():
+            raise HTTPException(409, "正在关机，请稍后再保存")
+        primary = minecraft_instance()
+        if minecraft:
+            primary.update(address=minecraft[0].address.strip(), lan_address=minecraft[0].lan_address.strip())
+        store_catalog(primary, catalog)
+        game_instances.clear()
+        game_instances.update(catalog)
+        state.update(server_address=primary["address"], server_lan_address=primary["lan_address"])
+        updates = {"game_instances": public_games()}
+        if targets_changed:
+            updates["instance_containers"] = (
+                {key: observed.get(game["container"], "missing") for key, game in catalog.items()}
+                if observed is not None and host.connection else {}
+            )
+        set_state(updates)
+        sync_game_logs()
+    audit(current["id"], "update_games", f"{len(catalog)} instances")
+    return get_games(current)
+
+
+def connected_game(instance):
+    game = game_instances.get(instance)
+    if not game:
+        raise HTTPException(404, "未配置这个游戏实例")
+    if not ssh_host or not ssh_host.connection:
+        raise HTTPException(503, "笔记本 SSH 未连接")
+    return game, ssh_host
+
+
+@app.get("/api/v1/admin/games/{instance}/logs")
+async def game_logs(instance: str, current=Depends(admin)):
+    if instance == "minecraft" and minecraft_enabled():
+        return await recent_logs(current)
+    game, host = connected_game(instance)
+    try:
+        lines = await host.game_logs(game)
+    except (OSError, RuntimeError, asyncssh.Error) as exc:
+        raise HTTPException(502, "无法读取此容器的日志，请检查容器是否存在及 Docker 权限") from exc
+    sync_game_logs()
+    return {"lines": lines}
+
+
+def sync_game_logs():
+    host = ssh_host
+    wanted = {instance: game_instances[instance] for instance in set(game_log_listeners.values())
+              if instance in game_instances and host and host.connection and state.get("host") == "online"}
+    for instance, (owner, game, task) in tuple(game_log_tasks.items()):
+        if owner is not host or game != wanted.get(instance) or task.done():
+            task.cancel()
+            game_log_tasks.pop(instance)
+    for instance, game in wanted.items():
+        if instance in game_log_tasks:
+            continue
+        def emit(line, key=instance):
+            message = f"event: game_log\ndata: {json.dumps({'line': line}, ensure_ascii=False)}\n\n"
+            for queue, selected in tuple(game_log_listeners.items()):
+                if selected == key:
+                    if queue.full():
+                        close_event_queue(queue)
+                    else:
+                        queue.put_nowait(message)
+        game_log_tasks[instance] = (host, game, asyncio.create_task(host.follow_logs(game, emit)))
+
+
+@app.post("/api/v1/admin/games/{instance}/commands")
+async def game_command(instance: str, data: CommandRequest, request: Request, current=Depends(admin)):
+    if instance == "minecraft" and minecraft_enabled():
+        return await command(data, request, current)
+    check_csrf(request, current)
+    game, host = connected_game(instance)
+    if not game["control_port"] or not game["control_token"]:
+        raise HTTPException(409, "请先在游戏实例设置中配置命令接口")
+    audit(current["id"], "game_command", instance)
+    try:
+        return {"output": await run_game_command(host.connection, game, data.input)}
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except Exception as exc:
+        logger.warning("Game command failed for %s: %s", instance, type(exc).__name__)
+        raise HTTPException(502, "命令接口未响应，请确认游戏已就绪及管理端口映射") from exc
+
+
+@app.post("/api/v1/admin/games/{instance}/completions")
+async def game_completions(instance: str, data: CompletionRequest, request: Request, current=Depends(admin)):
+    if instance == "minecraft" and minecraft_enabled():
+        return await completions(data, request, current)
+    check_csrf(request, current)
+    game, host = connected_game(instance)
+    if game["kind"] != "minecraft" or not game["control_port"] or not game["control_token"]:
+        raise HTTPException(404, "此实例不支持命令补全")
+    if data.cursor > len(data.input.encode("utf-16-le")) // 2:
+        raise HTTPException(422, "光标超出命令范围")
+    try:
+        response = await minecraft_request(host.connection, game, "completion", data.model_dump())
+    except Exception as exc:
+        raise HTTPException(502, "无法读取命令补全，请检查 Command API") from exc
+    return {"suggestions": response.get("suggestions", [])}
+
+
 @app.get("/api/v1/admin/ssh")
 def get_ssh_config(current=Depends(admin)):
     with connect() as db:
@@ -377,8 +574,10 @@ async def prepare_ssh_config(data):
                 config[key] = previous.get(key, "")
     if data.password and not data.private_key:
         config["private_key"] = ""
-    if not (config["password"] or config["private_key"]) or not config["mod_token"]:
-        raise HTTPException(422, "请填写 SSH 密码或私钥，以及 mod 密钥")
+    if not (config["password"] or config["private_key"]):
+        raise HTTPException(422, "请填写 SSH 密码或私钥")
+    if config["container"] and not config["mod_token"]:
+        raise HTTPException(422, "启用 Minecraft 时请填写 Command API 密钥")
     if not config["host_key"]:
         try:
             key = await asyncio.wait_for(asyncssh.get_server_host_key(config["host"], config["port"], config=None), 15)
@@ -400,8 +599,12 @@ async def test_ssh_config(data: SSHConfig, request: Request, current=Depends(adm
     config = await prepare_ssh_config(data)
     try:
         async with asyncssh.connect(**connection_options(config)) as connection:
-            result = await connection.run("docker inspect --format '{{json .State}}' " + config["container"], check=True, timeout=15)
-            container = json.loads(result.stdout)["Status"]
+            container = None
+            if config["container"]:
+                result = await connection.run("docker inspect --format '{{json .State}}' " + config["container"], check=True, timeout=15)
+                container = json.loads(result.stdout)["Status"]
+            else:
+                await connection.run("docker ps -a --format '{{.Names}}'", check=True, timeout=15)
             poweroff = True
             if config["username"] != "root":
                 result = await connection.run("sudo -n -l -- systemctl poweroff", check=False, timeout=10)
@@ -435,14 +638,25 @@ async def save_ssh_config(data: SSHConfig, request: Request, current=Depends(adm
         if agent is not None:
             raise HTTPException(409, "请先停止旧版笔记本代理，再启用 SSH")
         config = await prepare_ssh_config(data)
+        if any(game["container"] == config["container"] for game in game_instances.values()):
+            raise HTTPException(422, "Minecraft 容器已被额外游戏实例使用")
         if ssh_host:
+            previous_container = ssh_host.config["container"]
+            if previous_container and previous_container != config["container"]:
+                try:
+                    containers = await ssh_host.container_states()
+                except (OSError, RuntimeError, asyncssh.Error) as exc:
+                    raise HTTPException(409, "无法确认原 Minecraft 容器已停止，请保留原配置") from exc
+                if containers.get(previous_container) not in (None, "created", "exited"):
+                    raise HTTPException(409, "请先停止原 Minecraft 容器再修改配置")
             await ssh_host.close()
         with connect() as db:
             db.execute("INSERT INTO ssh_host VALUES (1,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config", (json.dumps(config),))
         ssh_host = SSHHost(config, state, set_state, ssh_log, current_policy())
+        configure_games(ssh_host)
         await ssh_host.start()
         await ssh_host.subscribe_logs(bool(admin_listeners))
-        set_state({"ssh_configured": True})
+        set_state({"ssh_configured": True, "game_instances": public_games()})
     audit(current["id"], "update_ssh", config["host"])
     return {"ok": True}
 
@@ -531,17 +745,17 @@ async def refresh_plug(request: Request, current=Depends(user)):
     return {"plug": "on" if value else "off"}
 
 
-@app.get("/api/v1/server/plug/power")
-def plug_power_history(current=Depends(user)):
-    key = state.get("plug_meter")
-    if not key:
-        return {"samples": []}
-    with connect() as db:
-        rows = db.execute(
-            "SELECT sampled_at, watts FROM plug_power WHERE meter = ? AND sampled_at >= ? ORDER BY sampled_at",
-            (key, time.time() - 86400 - 120),
-        ).fetchall()
-    return {"samples": [tuple(row) for row in rows]}
+@app.get("/api/v1/server/plug/energy")
+async def plug_energy_history(current=Depends(user)):
+    async with plug_lock:
+        if not isinstance(plug, CloudPlug) or not plug.meter_key:
+            return {"supported": False}
+        try:
+            history = await asyncio.to_thread(plug.daily_energy)
+        except Exception as exc:
+            logger.warning("Mi Home energy history unavailable: %s", type(exc).__name__)
+            raise HTTPException(502, "暂时无法读取米家用电记录，请稍后重试或检查米家云连接") from exc
+        return {"supported": True, **history}
 
 
 @app.put("/api/v1/admin/plug")
@@ -698,31 +912,49 @@ async def set_policy(data: PolicyUpdate, request: Request, current=Depends(admin
     return {**policy, "applied": applied}
 
 
-def update_operation(operation_id: str, status: str, detail: str):
+def update_operation(operation_id: str, status: str, detail: str, *, failed_step=None):
     previous = state.get("operation") or {}
     if previous.get("id") == operation_id and previous.get("status") == status and previous.get("detail") == detail:
         return
     with connect() as db:
-        db.execute("UPDATE operations SET status=?, detail=?, updated_at=? WHERE id=?", (status, detail, time.time(), operation_id))
-        row = db.execute("SELECT id, kind, status, detail, created_at FROM operations WHERE id=?", (operation_id,)).fetchone()
+        db.execute("UPDATE operations SET status=?, detail=?, updated_at=?, failed_step=? WHERE id=?",
+                   (status, detail, time.time(), failed_step, operation_id))
+        row = db.execute("SELECT id, kind, status, detail, created_at, instance_id AS instance, failed_step FROM operations WHERE id=?", (operation_id,)).fetchone()
     record = dict(row)
     set_state({"operation": record})
-    publish("operation", record)
+    if ssh_host is not None:
+        ssh_host.changed.set()
 
 
-async def run_start(operation_id: str):
+def create_operation(current, kind, detail, action, instance=None):
     global current_operation
+    operation_id = uuid.uuid4().hex
+    now = time.time()
+    with connect() as db:
+        db.execute("INSERT INTO operations(id,user_id,kind,status,detail,created_at,updated_at,instance_id) VALUES(?,?,?,?,?,?,?,?)",
+                   (operation_id, current["id"], kind, "running", detail, now, now, instance))
+        db.execute("INSERT INTO audit_events(created_at,user_id,action,detail) VALUES(?,?,?,?)",
+                   (now, current["id"], action, json.dumps({"id": operation_id, "instance": instance})))
+    current_operation = operation_id
+    set_state({"operation": {"id": operation_id, "kind": kind, "status": "running", "detail": detail,
+                             "created_at": now, "instance": instance}})
+    return operation_id
+
+
+async def run_start(operation_id: str, instance: str = "minecraft"):
+    global current_operation
+    stage = "检查笔记本和插座"
     try:
         with connect() as db:
             requested_at = db.execute("SELECT created_at FROM operations WHERE id=?", (operation_id,)).fetchone()[0]
-        if state["host"] == "online":
+        if state["host"] == "online" and ssh_host is None:
             if state["minecraft"] != "ready":
                 if state.get("container") in ("exited", "created"):
                     update_operation(operation_id, "running", "正在启动 Minecraft 容器")
                     await agent_request("start_container", {}, 30)
                 elif state.get("container") != "running":
                     raise RuntimeError("无法确认 Minecraft 容器状态，请检查主机")
-        else:
+        elif state["host"] != "online":
             update_operation(operation_id, "running", "正在确认插座状态")
             powered = await read_plug()
             if powered and ssh_host is None:
@@ -737,6 +969,27 @@ async def run_start(operation_id: str):
                     set_state({"ssh_error": None, "mod_error": None})
             set_state({"plug": "on", "shutdown": "none"})
         deadline = asyncio.get_running_loop().time() + 900
+        if ssh_host is not None:
+            while state["host"] != "online" or ssh_host.connection is None:
+                stage = "等待笔记本 SSH"
+                update_operation(operation_id, "running", "正在等待笔记本启动并开放 SSH")
+                state_changed.clear()
+                await asyncio.wait_for(state_changed.wait(), max(0, deadline - asyncio.get_running_loop().time()))
+            game = game_instances.get(instance)
+            container = game["container"] if game else ssh_host.config["container"]
+            name = game["name"] if game else "Minecraft"
+            stage = f"启动 {name} 容器"
+            update_operation(operation_id, "running", f"正在启动 {name}")
+            info = await ssh_host.inspect(container)
+            if info["State"]["Status"] in ("exited", "created"):
+                await ssh_host.execute("docker", "start", container)
+                info = await ssh_host.inspect(container)
+            if info["State"]["Status"] != "running":
+                raise RuntimeError(f"{name} 容器未进入运行状态，请检查容器日志")
+            if game:
+                await ssh_host.refresh_games()
+                update_operation(operation_id, "complete", f"{name} 容器已运行")
+                return
         while state["minecraft"] != "ready":
             if state.get("container") == "exited" and state.get("container_started_at"):
                 try:
@@ -746,16 +999,26 @@ async def run_start(operation_id: str):
                 if started_at >= datetime.fromtimestamp(requested_at, timezone.utc):
                     raise RuntimeError(f"Minecraft 容器已退出，退出码：{state.get('container_exit_code')}，请检查日志")
             if state["host"] == "online":
+                stage = "等待 Minecraft 就绪"
                 detail = "主机已上线，正在等待 Minecraft 就绪"
             else:
+                stage = "等待笔记本 SSH"
                 detail = "正在等待笔记本启动并开放 SSH"
             update_operation(operation_id, "running", detail)
             state_changed.clear()
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
-                raise TimeoutError("启动超时，请检查主机和容器日志")
+                raise TimeoutError
             await asyncio.wait_for(state_changed.wait(), remaining)
         update_operation(operation_id, "complete", "服务器可以加入")
+    except TimeoutError:
+        hint = {
+            "等待笔记本 SSH": state.get("ssh_error") or "请确认笔记本已启动，并能从 NAS 访问 SSH 端口。",
+            "等待 Minecraft 就绪": state.get("mod_error") or "请检查 Minecraft 容器日志和 command-api 状态。",
+        }.get(stage, "请检查插座状态或目标容器日志。")
+        logger.warning("Server start timed out during %s", stage)
+        failed_step = {"等待笔记本 SSH": "host", "等待 Minecraft 就绪": "loading"}.get(stage, "container" if stage.endswith("容器") else "plug")
+        update_operation(operation_id, "failed", f"{stage}超时。{hint}", failed_step=failed_step)
     except Exception as exc:
         logger.warning("Server start failed: %s", exc)
         update_operation(operation_id, "failed", str(exc) or "启动超时")
@@ -773,6 +1036,9 @@ async def run_shutdown(operation_id: str):
         while True:
             if state.get("shutdown") == "failed":
                 raise RuntimeError(state.get("shutdown_error") or "关机未完成")
+            if state.get("shutdown") == "host_retained":
+                update_operation(operation_id, "complete", "Minecraft 已停服，其他游戏仍需笔记本保持开机")
+                break
             if ssh_host is not None and state.get("host") != "online" and state.get("shutdown") == "poweroff_requested":
                 update_operation(operation_id, "complete", "主机已离线，插座状态会自动更新")
                 break
@@ -798,37 +1064,121 @@ async def run_shutdown(operation_id: str):
         current_operation = None
 
 
-@app.post("/api/v1/admin/server/shutdown")
-async def stop_server(request: Request, current=Depends(admin)):
+async def run_instance_stop(operation_id, instance, host, game):
     global current_operation
+    name = game["name"] if game else "Minecraft"
+    try:
+        async with host.shutdown_lock:
+            update_operation(operation_id, "running", f"正在保存并停止 {name}")
+            before = await host.inspect(game["container"] if game else host.config["container"])
+            host.check_stoppable(before)
+            if game:
+                await stop_game(host.connection, game)
+            else:
+                await host.mod_request("shutdown_manual", {}, 75)
+            await host.wait_stopped(before)
+            if game:
+                await host.refresh_games()
+            else:
+                await host.refresh_container()
+            update_operation(operation_id, "complete", f"{name} 已安全停止")
+    except Exception as exc:
+        logger.warning("Instance stop failed for %s: %s", instance, type(exc).__name__)
+        detail = str(exc) if isinstance(exc, RuntimeError) else "未能确认安全停服，请检查管理接口和容器日志"
+        update_operation(operation_id, "failed", detail)
+    finally:
+        current_operation = None
+
+
+async def run_host_poweroff(operation_id, host):
+    global current_operation
+    try:
+        async with host.shutdown_lock:
+            update_operation(operation_id, "running", "正在复核主机上的游戏实例")
+            blockers = await host.poweroff()
+            if blockers:
+                raise RuntimeError(f"笔记本保持开机，以下实例仍在运行或状态未知：{'、'.join(blockers)}")
+            update_operation(operation_id, "complete", "已请求笔记本关机，插座状态会自动更新")
+    except Exception as exc:
+        logger.warning("Host poweroff failed: %s", type(exc).__name__)
+        if state.get("shutdown") == "poweroff_requested":
+            set_state({"shutdown": "failed"})
+        update_operation(operation_id, "failed", str(exc) if isinstance(exc, RuntimeError) else "无法确认主机可安全关机")
+    finally:
+        current_operation = None
+
+
+@app.post("/api/v1/admin/host/poweroff")
+async def poweroff_host(request: Request, current=Depends(admin)):
     check_csrf(request, current)
     async with operation_lock:
+        host = ssh_host
+        if not host or not host.connection:
+            raise HTTPException(503, "笔记本 SSH 未连接")
+        if not (host.config["container"] or game_instances):
+            raise HTTPException(409, "尚未配置受管游戏实例，无法确认主机可安全关机")
+        if current_operation or automation.running or host.shutdown_lock.locked():
+            raise HTTPException(409, "已有其他电源操作或自动化任务进行中")
+        operation_id = create_operation(current, "poweroff", "准备关机", "poweroff_host")
+        asyncio.create_task(run_host_poweroff(operation_id, host))
+        return {"id": operation_id}
+
+
+@app.post("/api/v1/admin/games/{instance}/stop")
+async def stop_instance(instance: str, request: Request, current=Depends(admin)):
+    check_csrf(request, current)
+    async with operation_lock:
+        host = ssh_host
+        if instance == "minecraft" and minecraft_enabled():
+            game = None
+            if not host or not host.mod:
+                raise HTTPException(503, "Minecraft 安全停服需要 SSH 和 Command API 已连接")
+        else:
+            game, host = connected_game(instance)
+            if not game["control_port"] or not game["control_token"]:
+                raise HTTPException(409, "此实例未配置安全停服接口")
+        if current_operation or automation.running or host.shutdown_lock.locked():
+            raise HTTPException(409, "已有其他电源操作或自动化任务进行中")
+        operation_id = create_operation(current, "stop", "准备停服", "stop_instance", instance)
+        asyncio.create_task(run_instance_stop(operation_id, instance, host, game))
+        return {"id": operation_id}
+
+
+@app.post("/api/v1/admin/server/shutdown")
+async def stop_server(request: Request, current=Depends(admin)):
+    check_csrf(request, current)
+    async with operation_lock:
+        if not minecraft_enabled():
+            raise HTTPException(404, "未配置 Minecraft 实例")
         if automation.running:
             raise HTTPException(409, "MAA 正在运行，暂不能关机")
         if current_operation:
             raise HTTPException(409, "Another lifecycle operation is in progress")
         if state.get("host") != "online" or state.get("minecraft") != "ready" or plug is None:
             raise HTTPException(409, "Host, Minecraft, or smart plug is unavailable")
-        operation_id = uuid.uuid4().hex
-        now = time.time()
-        with connect() as db:
-            db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?,?)", (operation_id, current["id"], "shutdown", "running", "准备关机", now, now))
-        audit(current["id"], "shutdown", operation_id)
-        current_operation = operation_id
+        operation_id = create_operation(current, "shutdown", "准备关机", "shutdown", "minecraft")
         asyncio.create_task(run_shutdown(operation_id))
         return {"id": operation_id}
 
 
 @app.post("/api/v1/server/start")
-async def start_server(request: Request, current=Depends(user)):
-    global current_operation
+async def start_server(request: Request, instance: str = "minecraft", current=Depends(user)):
     check_csrf(request, current)
     async with operation_lock:
+        if instance == "minecraft" and not minecraft_enabled():
+            raise HTTPException(404, "未配置 Minecraft 实例")
+        if instance != "minecraft" and (instance not in game_instances or ssh_host is None):
+            raise HTTPException(404, "未配置这个游戏实例")
+        if ssh_host is not None and ssh_host.shutdown_lock.locked():
+            raise HTTPException(409, "正在停服，请稍后再启动")
         if automation.running and state.get("host") != "online":
             raise HTTPException(409, "MAA 正在唤醒笔记本，请等 SSH 上线后再开服")
         if state.get("shutdown") in ("preparing", "poweroff_requested"):
             raise HTTPException(409, "Server is shutting down; wait for the plug to turn off")
         if current_operation:
+            active = state.get("operation") or {}
+            if active.get("id") != current_operation or active.get("kind") != "start" or active.get("instance") != instance:
+                raise HTTPException(409, "已有其他开关机操作进行中")
             return {"id": current_operation}
         now_monotonic = time.monotonic()
         recent = [value for value in start_attempts.get(current["id"], []) if value > now_monotonic - 60]
@@ -838,23 +1188,23 @@ async def start_server(request: Request, current=Depends(user)):
         start_attempts[current["id"]] = recent
         if state.get("shutdown") == "failed":
             set_state({"shutdown": "none", "shutdown_error": None})
-        operation_id = uuid.uuid4().hex
-        now = time.time()
-        with connect() as db:
-            db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?,?)", (operation_id, current["id"], "start", "running", "准备启动", now, now))
-        audit(current["id"], "start", operation_id)
-        current_operation = operation_id
-        asyncio.create_task(run_start(operation_id))
+        operation_id = create_operation(current, "start", "准备启动", "start", instance)
+        asyncio.create_task(run_start(operation_id, instance))
         return {"id": operation_id}
 
 
 @app.get("/api/v1/operations/{operation_id}")
 def get_operation(operation_id: str, current=Depends(user)):
     with connect() as db:
-        row = db.execute("SELECT id, kind, status, detail, created_at, updated_at FROM operations WHERE id=?", (operation_id,)).fetchone()
+        row = db.execute("SELECT id, kind, status, detail, created_at, updated_at, instance_id AS instance, failed_step FROM operations WHERE id=?", (operation_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Operation not found")
     return dict(row)
+
+
+@app.post("/api/v1/games/{instance}/start")
+async def start_game_instance(instance: str, request: Request, current=Depends(user)):
+    return await start_server(request, instance, current)
 
 
 @app.post("/api/v1/admin/commands")
@@ -1042,17 +1392,20 @@ async def change_password(data: PasswordChange, request: Request, current=Depend
 
 
 @app.get("/api/v1/events")
-async def events(request: Request, logs: bool = False, current=Depends(user)):
+async def events(request: Request, logs: bool = False, game_log: str = "", current=Depends(user)):
     queue = asyncio.Queue(maxsize=128)
     snapshot = f"event: status\ndata: {json.dumps(state)}\n\n"
     listeners.add(queue)
     listener_users[queue] = current["id"]
-    is_admin = current["role"] == "admin" and logs
+    is_admin = current["role"] == "admin" and (logs or (game_log == "minecraft" and minecraft_enabled()))
     async def stream():
         try:
             if is_admin and queue in listeners:
                 admin_listeners.add(queue)
                 await sync_log_subscription()
+            if game_log in game_instances and current["role"] == "admin" and queue in listeners:
+                game_log_listeners[queue] = game_log
+                sync_game_logs()
             if queue in listeners and time.time() < current["expires_at"]:
                 yield snapshot
             while True:
@@ -1078,6 +1431,8 @@ async def events(request: Request, logs: bool = False, current=Depends(user)):
         finally:
             listeners.discard(queue)
             listener_users.pop(queue, None)
+            if game_log_listeners.pop(queue, None):
+                sync_game_logs()
             if is_admin:
                 admin_listeners.discard(queue)
                 await sync_log_subscription()
@@ -1119,7 +1474,7 @@ async def agent_socket(ws: WebSocket):
         await ws.close(code=1008)
         return
     async with agent_connect_lock:
-        if agent is not None or ssh_host is not None:
+        if agent is not None or ssh_host is not None or game_instances:
             await ws.close(code=1008)
             return
         await ws.accept()

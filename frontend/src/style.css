@@ -53,11 +53,17 @@ code { font-family: 'Cascadia Code', Consolas, monospace; }
 .page-content > .moe-page-heading { margin-bottom: 28px; }
 .page-content > .moe-page-heading p { margin-top: 8px; font-size: 13px; }
 .page-feedback { margin-bottom: 20px; }
+.server-hero + .page-feedback { margin-top: 16px; }
+.skip-link { position: fixed; z-index: 20; inset: 8px auto auto 8px; padding: 10px 14px; translate: 0 -150%; background: var(--moe-surface); color: var(--moe-primary); }
+.skip-link:focus-visible { translate: 0; }
+#main-content { scroll-margin-top: 72px; }
+html[data-theme="dark"] { color-scheme: dark; }
 .server-hero { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 24px; padding: 30px 34px; border: 1px solid var(--moe-line); border-radius: 18px; background: var(--moe-surface); }
 .server-hero[data-ready="true"] { background: linear-gradient(110deg, var(--moe-surface), var(--moe-accent)); border-color: color-mix(in srgb, var(--moe-primary) 25%, var(--moe-line)); }
 .hero-content h2 { margin: 18px 0 8px; font-size: 28px; font-weight: 650; letter-spacing: -.035em; line-height: 1.3; }
 .hero-content > p { font-size: 13px; color: var(--moe-muted); line-height: 1.8; }
 .hero-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+.game-picker { width: min(100%, 24rem); margin-top: 20px; }
 .hero-elapsed { font-size: 12px; color: var(--moe-muted); }
 .status-dot { width: 5px; height: 5px; border-radius: 50%; display: inline-block; background: currentColor; margin-right: 5px; }
 .metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin: 20px 0; }
@@ -112,8 +118,9 @@ code { font-family: 'Cascadia Code', Consolas, monospace; }
 .console-input { display: flex; align-items: end; gap: 12px; margin-top: 18px; }
 .console-input > .moe-field { flex: 1; min-width: 0; }
 .suggestions { list-style: none; padding: 6px; margin-top: 8px; border: 1px solid var(--moe-line); border-radius: 12px; max-height: 220px; overflow: auto; background: var(--moe-surface); }
-.suggestions li { cursor: pointer; padding: 8px 12px; font-size: 13px; border-radius: 6px; }
-.suggestions li[aria-selected="true"] { background: var(--moe-accent); color: var(--moe-primary-ink); }
+.suggestions button { width: 100%; padding: 8px 12px; text-align: start; font-size: 13px; border-radius: 6px; overflow-wrap: anywhere; }
+.suggestions button:hover, .suggestions button[data-active="true"] { background: var(--moe-accent); color: var(--moe-primary-ink); }
+.suggestions button:focus-visible { outline: 2px solid var(--moe-primary); outline-offset: -2px; }
 .suggestions small { color: var(--moe-muted); margin-left: 8px; }
 .log-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 16px; margin-bottom: 20px; }
 .log-controls > .moe-field { flex: 1; min-width: 180px; }

@@ -1,12 +1,13 @@
 import asyncio
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import asyncssh
 from websockets.asyncio.server import serve
 
 from app.ssh_host import SSHHost, connection_options
+from app.game_control import minecraft_request
 
 
 class SSHHostTests(unittest.IsolatedAsyncioTestCase):
@@ -60,6 +61,8 @@ class SSHHostTests(unittest.IsolatedAsyncioTestCase):
                 return
             elif proc.command.startswith("docker wait"):
                 proc.stdout.write(str(self.exit_code))
+            elif proc.command.startswith("docker ps -a"):
+                proc.stdout.write("minecraft " + ("exited" if self.exited else "running"))
             elif "systemctl poweroff" in proc.command:
                 self.poweroff = True
             proc.exit(0)
@@ -89,6 +92,8 @@ class SSHHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state["forge_version"], "47.4.2")
         response = await self.host.request("command", {"input": "list"}, 5)
         self.assertEqual(response["output"], ["ok"])
+        adapter = {"control_port": self.config["mod_port"], "control_token": self.config["mod_token"]}
+        self.assertEqual((await minecraft_request(self.host.connection, adapter, "command", {"input": "list"}))["output"], ["ok"])
         completion = await self.host.request("completion", {"input": "li", "cursor": 2}, 5)
         self.assertEqual(completion["suggestions"], [{"text": "list", "start": 0, "end": 2}])
         await self.host.shutdown()
@@ -120,6 +125,45 @@ class SSHHostTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncssh.HostKeyNotVerifiable):
             async with asyncssh.connect(**connection_options(config)):
                 self.fail("Untrusted server was accepted")
+
+    async def test_running_extra_game_retains_host_after_minecraft_stops(self):
+        await self.host.start()
+        await asyncio.wait_for(self.ready.wait(), 5)
+        self.host.games = {"terraria": {"container": "terraria"}}
+        execute = self.host.execute
+
+        async def inspect_extra(*args, **kwargs):
+            if args == ("docker", "ps", "-a", "--format", "{{.Names}} {{.State}}"):
+                return "minecraft exited\nterraria running"
+            return await execute(*args, **kwargs)
+
+        with patch.object(self.host, "execute", AsyncMock(side_effect=inspect_extra)):
+            await self.host.shutdown()
+        self.assertTrue(self.exited)
+        self.assertFalse(self.poweroff)
+        self.assertEqual(self.state["shutdown"], "host_retained")
+
+    async def test_host_tracks_games_without_minecraft_and_blocks_unknown_state(self):
+        self.host.config["container"] = ""
+        self.host.games = {"terraria": {"container": "terraria"}}
+        execute = self.host.execute
+
+        async def list_containers(*args, **kwargs):
+            if args[:3] == ("docker", "ps", "-a"):
+                return "terraria running"
+            return await execute(*args, **kwargs)
+
+        with patch.object(self.host, "execute", AsyncMock(side_effect=list_containers)):
+            await self.host.start()
+            async with asyncio.timeout(5):
+                while self.state.get("instance_containers") != {"terraria": "running"}:
+                    self.host.changed.clear()
+                    await self.host.changed.wait()
+            self.assertEqual(self.state["host"], "online")
+            self.assertIsNone(self.host.mod)
+            self.assertEqual(await self.host.poweroff_blockers(["unknown-game"]), ["terraria", "unknown-game"])
+            self.assertEqual(await self.host.poweroff(), ["terraria"])
+        self.assertFalse(self.poweroff)
 
     async def test_password_login_does_not_read_default_identity_files(self):
         with patch("asyncssh.connection.load_default_keypairs", side_effect=PermissionError), patch(

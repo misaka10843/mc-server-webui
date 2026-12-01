@@ -28,6 +28,7 @@ defineProps<{
 <style scoped>
 .power-progress { grid-column: 1 / -1; min-width: 0; padding: 16px 20px; border: 1px solid var(--moe-line); border-radius: 16px; background: var(--moe-surface); }
 header { display: flex; gap: 14px; align-items: center; }
+header > div:last-child { min-width: 0; overflow-wrap: anywhere; }
 header p { margin: 4px 0 0; font-size: .83rem; color: var(--moe-muted); }
 ol { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 8px; padding: 0; margin: 16px 0 0; list-style: none; }
 li { display: flex; align-items: center; gap: 7px; padding-block: 9px 2px; border-top: 2px solid var(--moe-line); font-size: .78rem; color: var(--moe-muted); }
@@ -35,12 +36,12 @@ li[data-state="done"], li[data-state="running"] { border-color: var(--moe-primar
 .step-dot { width: 16px; height: 16px; flex: 0 0 16px; display: grid; place-items: center; border-radius: 50%; background: var(--moe-accent); }
 li[data-state="running"] .step-dot { background: currentColor; animation: step-pulse 1.4s ease-out infinite; }
 .power-signal { position: relative; width: 42px; height: 42px; flex: 0 0 42px; border-radius: 12px; background: var(--moe-accent); color: var(--moe-primary); }
-.power-signal i { position: absolute; left: 50%; top: 50%; width: var(--arc); height: var(--arc); translate: -50% -50%; border: 2px solid transparent; border-top-color: currentColor; border-radius: 50%; }
+.power-signal i { position: absolute; left: 50%; top: calc(50% + 6px); width: var(--arc); height: var(--arc); translate: -50% -50%; border: 2px solid transparent; border-top-color: currentColor; border-radius: 50%; }
 .power-signal i:nth-child(1) { --arc: 32px; --delay: .4s; }
 .power-signal i:nth-child(2) { --arc: 23px; --delay: .2s; }
 .power-signal i:nth-child(3) { --arc: 14px; --delay: 0s; }
-.power-signal b { position: absolute; inset: 21px auto auto 19px; width: 4px; height: 4px; border-radius: 50%; background: currentColor; }
-[data-phase="running"] i { animation: signal 1.4s var(--delay) infinite both; }
+.power-signal b { position: absolute; top: calc(50% + 8px); left: 50%; translate: -50% -50%; width: 4px; height: 4px; border-radius: 50%; background: currentColor; }
+[data-phase="running"] i { animation: signal 1.4s var(--delay) 3 both; }
 [data-phase="complete"] .power-signal { animation: step-pulse .55s ease-out; }
 [data-phase="failed"] .power-signal, li[data-state="failed"] { color: #d75062; }
 [data-phase="failed"] .power-signal { animation: signal-error .35s ease-out; }

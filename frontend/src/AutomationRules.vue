@@ -53,14 +53,14 @@ onMounted(() => act("load"))
       <template v-if="!raw">
         <div class="form-grid">
           <MoeSwitch v-model="rule.enabled" label="启用每日任务" />
-          <MoeInput v-model="rule.daily_at" label="运行时间" type="time" required />
-          <MoeInput v-model="rule.profile" label="MAA 配置名称" required />
-          <MoeInput v-model="rule.task" label="MAA 任务名称" required />
+          <MoeInput name="daily_at" autocomplete="off" v-model="rule.daily_at" label="运行时间" type="time" required />
+          <MoeInput name="profile" autocomplete="off" v-model="rule.profile" label="MAA 配置名称" required />
+          <MoeInput name="task" autocomplete="off" v-model="rule.task" label="MAA 任务名称" required />
           <MoeSwitch v-model="rule.shutdown_after" label="成功后尝试关机" />
         </div>
-        <MoeInput :model-value="containers" label="受保护容器" description="多个容器用逗号分隔。Minecraft 自动纳入关机检查。" @change="containers = ($event.target as HTMLInputElement).value" />
+        <MoeInput :model-value="containers" label="受保护容器" description="多个容器用逗号分隔。已登记的游戏实例会自动纳入关机检查。" @change="containers = ($event.target as HTMLInputElement).value" />
       </template>
-      <MoeTextarea v-else v-model="source" label="JSON 规则" :rows="10" spellcheck="false" />
+      <MoeTextarea name="source" autocomplete="off" v-else v-model="source" label="JSON 规则" :rows="10" spellcheck="false" />
       <div class="form-actions">
         <MoeButton type="submit" :disabled="busy">保存规则</MoeButton>
         <MoeButton variant="bordered" :disabled="busy || run?.status === 'running'" @click="act('run')">立即运行已保存任务</MoeButton>

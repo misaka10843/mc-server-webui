@@ -25,6 +25,6 @@ COPY --chmod=755 agent/mc_agent/idle.py /app/mc_agent/idle.py
 COPY --chmod=755 --from=frontend /src/frontend/dist /app/static
 COPY --chmod=644 deploy/entrypoint.py /app/entrypoint.py
 ENV PYTHONPATH=/app PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MCWEB_DB=/data/mcweb.sqlite3 MCWEB_STATIC_DIR=/app/static
-RUN groupadd --gid 1000 mcweb && useradd --uid 1000 --gid mcweb --no-create-home mcweb
+RUN groupadd --gid 1000 mcweb && useradd --uid 1000 --gid mcweb --create-home mcweb
 ENTRYPOINT ["python", "/app/entrypoint.py"]
 CMD ["python", "-m", "app.server"]
